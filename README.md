@@ -80,6 +80,14 @@ const onData = addBleListener(BleEvents.DATA, payload => {
   console.log('Data type:', payload.dataType, payload.data);
 });
 
+// Read the model number when the connected firmware includes it in its
+// device-version response. The SDK normalizes it to `payload.modelNumber`.
+const onModelInfo = addBleListener(BleEvents.DATA, payload => {
+  if (payload.modelNumber) {
+    console.log('Wearable model number:', payload.modelNumber);
+  }
+});
+
 const onDisconnected = addBleListener(BleEvents.DISCONNECTED, () => {
   console.log('Disconnected');
 });
@@ -243,6 +251,12 @@ Mental wellness note:
 | `BleEvents.CONNECT_FAILED` | `error` | Connection attempt failed |
 | `BleEvents.DATA` | `dataType`, `dataEnd`, `data` | Parsed device data |
 | `BleEvents.BLE_STATE_CHANGED` | `state` | Bluetooth power state |
+
+To retrieve device version and any model number reported by the firmware, call
+`getDeviceVersion()` after connecting. Its response arrives as a regular
+`BleEvents.DATA` event. When a model value is present in the native payload, the
+JS bridge exposes it as the top-level string `payload.modelNumber`; the vendor
+firmware must provide that value for it to be available.
 
 ---
 

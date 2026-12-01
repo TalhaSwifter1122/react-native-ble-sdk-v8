@@ -114,6 +114,21 @@ export function addBleListener(eventName, callback) {
             }
             case BleEvents.DATA:
                 if (isAndroid && payload?.dataType === undefined) return;
+                // Firmware versions differ in the key used for the product model.
+                // Normalize known spellings so app code can read payload.modelNumber.
+                {
+                    const data = payload?.data;
+                    const modelNumber = payload?.modelNumber
+                        ?? data?.modelNumber
+                        ?? data?.ModelNumber
+                        ?? data?.modelNo
+                        ?? data?.ModelNo
+                        ?? data?.model
+                        ?? data?.Model;
+                    if (modelNumber != null) {
+                        payload = { ...payload, modelNumber: String(modelNumber) };
+                    }
+                }
                 if (payload?.data?.TempData == null && payload?.data?.temperature != null) {
                     callback({ ...payload, data: { ...payload.data, TempData: payload.data.temperature } });
                 } else {

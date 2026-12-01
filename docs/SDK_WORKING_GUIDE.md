@@ -371,8 +371,8 @@ Default upload config:
 
 ```js
 {
-  baseUrl: 'http://167.172.132.179:5000',
-  endpoint: '/JC_band_data_dump',
+  baseUrl: 'https://band.myfitnesscoach.cc',
+  endpoint: '/save_band_data',
   authToken: 'Bearer YOUR_TOKEN',
   deviceId: 'test-device-001',
   timeoutMs: 30000,
