@@ -133,8 +133,13 @@ final class BandPacket {
                                         String uuid, String name, long millis, Map<String, Object> offsets) {
         String time = timestamp(millis);
         String local = localTimestamp(millis);
+        Object rawEnd = first(vendor, "End", "dataEnd", "DataEnd");
+        boolean dataEnd = rawEnd == null || !Boolean.FALSE.equals(rawEnd)
+                && !(rawEnd instanceof Number && ((Number) rawEnd).intValue() == 0)
+                && !(rawEnd instanceof String && ("false".equalsIgnoreCase(((String) rawEnd).trim())
+                || "0".equals(((String) rawEnd).trim())));
         Map<String, Object> packet = fields("dataType", type, "iosDataType", type,
-                "rawDataType", rawType, "dataTypeName", typeName, "dataEnd", !Boolean.FALSE.equals(vendor.get("End")),
+                "rawDataType", rawType, "dataTypeName", typeName, "dataEnd", dataEnd,
                 "uuid", uuid == null ? "" : uuid, "platform", "android", "rawVendorPayload", vendor);
         if (uuid != null) packet.put("address", uuid);
         if (name != null) packet.put("name", name);
@@ -145,6 +150,16 @@ final class BandPacket {
 
         Object content = first(vendor, "Data", "dicData");
         Map<String, Object> data = new LinkedHashMap<>(map(content));
+        if (rawType == 127 && content instanceof List) {
+            List<Map<String, Object>> groups = new ArrayList<>();
+            for (Object item : (List<?>) content) {
+                if (item instanceof Map) groups.add(ppiGroup(map(item)));
+            }
+            data.put("arrayPPIData", groups);
+            data.putAll(clock);
+            packet.put("data", data);
+            return packet;
+        }
         if (content != null) packet.putAll(fields("Data", content, "dicData", content));
         if (content instanceof List) {
             String key = historyKey(rawType);
@@ -164,6 +179,21 @@ final class BandPacket {
         data.putAll(clock);
         packet.put("data", data);
         return packet;
+    }
+
+    private static Map<String, Object> ppiGroup(Map<String, Object> raw) {
+        Map<String, Object> group = new LinkedHashMap<>();
+        Object rawValues = first(raw, "arrayPPIData", "ppiData", "PPIData", "PPI", "ppi",
+                "RRIntervalData", "rrInterval");
+        List<Number> values = numbers(rawValues, false);
+        Object date = first(raw, "date", "Date", "time", "Time", "measureTime", "MeasureTime");
+        Object groupCount = first(raw, "groupCount", "GroupCount", "group_count");
+        Object currentIndex = first(raw, "currentIndex", "CurrentIndex", "current_index");
+        group.put("groupCount", groupCount == null ? 0 : groupCount);
+        group.put("currentIndex", currentIndex == null ? 0 : currentIndex);
+        group.put("arrayPPIData", values);
+        if (date != null) group.put("date", date);
+        return group;
     }
 
     private static String historyKey(int type) {
@@ -230,9 +260,8 @@ final class BandPacket {
                 adjust(record, "temperature", offset(config, "temperatureOffset"));
                 break;
             case 127:
-                Number interval = number(raw, "PPI", "ppi", "PPIData", "RRIntervalData", "rrInterval");
-                record.putAll(fields("ppi", interval, "PPI", interval, "rrInterval", interval,
-                        "RRIntervalData", interval));
+                Object values = first(raw, "arrayPPIData", "ppiData", "PPIData", "PPI", "ppi", "RRIntervalData", "rrInterval");
+                record.put("arrayPPIData", numbers(values, false));
                 Object recordTime = first(raw, "Date", "date", "Time", "time", "MeasureTime", "measureTime",
                         "measurementTime", "timestamp", "StartTime", "startTime");
                 if (recordTime != null) record.putAll(fields("measurementTime", recordTime, "timestamp", recordTime,
