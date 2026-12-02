@@ -1117,10 +1117,23 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         connected = true;
         saveLastDevice(connectedAddress, connectedName);
         reconnectAttempts = 0;
+        syncDeviceClockToPhone();
         emitConnectedDevice();
         emitState("connected");
         if (uploader.isEnabled()) setRealtimeData(1);
         flushCommandQueue();
+    }
+
+    private void syncDeviceClockToPhone() {
+        java.util.Calendar now = java.util.Calendar.getInstance();
+        MyDeviceTime time = new MyDeviceTime();
+        time.setYear(now.get(java.util.Calendar.YEAR));
+        time.setMonth(now.get(java.util.Calendar.MONTH) + 1);
+        time.setDay(now.get(java.util.Calendar.DAY_OF_MONTH));
+        time.setHour(now.get(java.util.Calendar.HOUR_OF_DAY));
+        time.setMinute(now.get(java.util.Calendar.MINUTE));
+        time.setSecond(now.get(java.util.Calendar.SECOND));
+        queueCommand(BleSDK.SetDeviceTime(time));
     }
 
     private void emitConnectedDevice() {

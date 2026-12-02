@@ -222,25 +222,27 @@ final class BandPacket {
         group.put("groupCount", groupCount == null ? 0 : groupCount);
         group.put("currentIndex", currentIndex == null ? 0 : currentIndex);
         group.put("arrayPPIData", values);
-        if (date != null) group.put("date", correctedPpiDate(String.valueOf(date)));
+        if (date != null) group.put("date", correctVendorHistoryYear(date));
         return group;
     }
 
-    private static String correctedPpiDate(String value) {
+    private static Object correctVendorHistoryYear(Object value) {
+        if (!(value instanceof String)) return value;
+        String text = (String) value;
+        java.util.regex.Matcher matcher = java.util.regex.Pattern
+                .compile("^(\\s*)(\\d{4})([./-].*)$").matcher(text);
+        if (!matcher.matches()) return value;
         try {
-            DateTimeFormatter format = DateTimeFormatter.ofPattern("uuuu.MM.dd HH:mm:ss");
-            java.time.LocalDateTime parsed = java.time.LocalDateTime.parse(value, format);
+            int year = Integer.parseInt(matcher.group(2));
             int currentYear = java.time.LocalDate.now().getYear();
-            // Some Android vendor SDK builds return PPI history years exactly
-            // ten years ahead of the device date. Preserve plausible dates and
-            // correct only this clearly-future case; rawVendorPayload retains
-            // the original vendor value for diagnostics.
-            if (parsed.getYear() >= currentYear + 10) {
-                parsed = parsed.minusYears(10);
-                return format.format(parsed);
+            // Android history may contain measurements logged while the band
+            // clock was ten years ahead. Correct that year only; preserve each
+            // historical date and clock field, including its time of day.
+            if (year >= currentYear + 10) {
+                return matcher.group(1) + (year - 10) + matcher.group(3);
             }
-        } catch (java.time.DateTimeException ignored) {
-            // Keep unknown vendor date formats unchanged.
+        } catch (NumberFormatException ignored) {
+            // Leave unrecognized vendor values untouched.
         }
         return value;
     }
@@ -266,8 +268,14 @@ final class BandPacket {
     private static Map<String, Object> historyRecord(Map<String, Object> raw, int type, Map<String, Object> config) {
         Map<String, Object> record = new LinkedHashMap<>(raw);
         Object date = first(raw, "Date", "date", "StartTime", "startTime");
-        record.put("date", date);
-        record.put("startTime", date);
+        Object correctedDate = correctVendorHistoryYear(date);
+        if (correctedDate != null) {
+            record.put("date", correctedDate);
+            record.put("startTime", correctedDate);
+        }
+        for (String key : new String[] {"Date", "StartTime", "startTime", "EndTime", "endTime"}) {
+            if (record.containsKey(key)) record.put(key, correctVendorHistoryYear(record.get(key)));
+        }
         switch (type) {
             case 24: case 25: case 29:
                 record.putAll(fields("steps", number(raw, "Step", "KDetailMinterStep", "steps", "step"),
