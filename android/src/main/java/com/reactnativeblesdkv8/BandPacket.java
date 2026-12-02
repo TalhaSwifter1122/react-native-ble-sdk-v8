@@ -154,6 +154,7 @@ final class BandPacket {
                     if (item instanceof Map) records.add(historyRecord(map(item), rawType, offsets));
                 }
                 data.put(key, records);
+                if (rawType == 127) normalizePpiHistory(data, records, time, local, millis);
             } else {
                 data.put("records", content);
             }
@@ -229,12 +230,43 @@ final class BandPacket {
                 adjust(record, "temperature", offset(config, "temperatureOffset"));
                 break;
             case 127:
-                record.put("ppi", number(raw, "PPI", "ppi", "PPIData", "RRIntervalData", "rrInterval"));
+                Number interval = number(raw, "PPI", "ppi", "PPIData", "RRIntervalData", "rrInterval");
+                record.putAll(fields("ppi", interval, "PPI", interval, "rrInterval", interval,
+                        "RRIntervalData", interval));
+                Object recordTime = first(raw, "Date", "date", "Time", "time", "MeasureTime", "measureTime",
+                        "measurementTime", "timestamp", "StartTime", "startTime");
+                if (recordTime != null) record.putAll(fields("measurementTime", recordTime, "timestamp", recordTime,
+                        "collectedAt", recordTime));
                 break;
             default:
                 break;
         }
         return record;
+    }
+
+    private static void normalizePpiHistory(Map<String, Object> data, List<Map<String, Object>> records,
+                                            String time, String local, long millis) {
+        List<Map<String, Object>> normalized = new ArrayList<>();
+        for (Map<String, Object> raw : records) {
+            Map<String, Object> record = new LinkedHashMap<>(raw);
+            Number interval = number(record, "ppi", "PPI", "PPIData", "RRIntervalData", "rrInterval");
+            if (interval == null) continue;
+            Object recordTime = first(record, "measurementTime", "timestamp", "collectedAt", "date", "time");
+            String recordTimestamp = recordTime == null ? time : String.valueOf(recordTime);
+            record.putAll(fields("ppi", interval, "PPI", interval, "rrInterval", interval,
+                    "RRIntervalData", interval, "measurementTime", recordTimestamp,
+                    "timestamp", recordTimestamp, "collectedAt", recordTimestamp,
+                    "collectedAtLocal", local, "collectedAtMs", millis));
+            normalized.add(record);
+        }
+        data.put("arrayPPIData", normalized);
+        data.put("arrayRRIntervalData", normalized);
+        if (!normalized.isEmpty()) {
+            Map<String, Object> latest = normalized.get(normalized.size() - 1);
+            Number interval = number(latest, "ppi");
+            data.putAll(fields("ppi", interval, "PPI", interval, "rrInterval", interval,
+                    "RRIntervalData", interval, "measurementTime", latest.get("measurementTime")));
+        }
     }
 
     private static void normalizeSleep(Map<String, Object> record, boolean combined, Map<String, Object> config) {

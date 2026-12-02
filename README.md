@@ -153,6 +153,12 @@ receive time. Realtime PPI/RR packets are normalized into `data.arrayPPIData`
 with `ppi`, `rrInterval`, `measurementTime`, `collectedAt`, and
 `collectedAtMs` on each record.
 
+PPI history packets (`dataType: 82`) are emitted and included by native
+auto-upload. Their normalized records are available in `data.arrayPPIData`
+and `data.arrayRRIntervalData`, with `ppi` and `rrInterval` aliases. History
+reads return up to 50 records; when the response says more data remains
+(`dataEnd: false`), call `getPPIHistory(2)` for the next page.
+
 For HTTP endpoints on iOS, add an App Transport Security exception in the host
 app's `Info.plist`, or use HTTPS in production.
 

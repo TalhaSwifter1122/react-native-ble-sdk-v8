@@ -867,7 +867,14 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
         }];
     }
 
-    if (records.count == 0) return;
+    if (records.count == 0) {
+        // Preserve the vendor's parsed history payload if its interval field
+        // uses an unrecognized shape, so it remains visible and uploadable.
+        if ([data[@"arrayPPIData"] isKindOfClass:[NSArray class]]) {
+            data[@"arrayRRIntervalData"] = data[@"arrayPPIData"];
+        }
+        return;
+    }
 
     NSDictionary *latest = records.lastObject;
     NSNumber *interval = [self rrIntervalNumberFromDictionary:latest];
