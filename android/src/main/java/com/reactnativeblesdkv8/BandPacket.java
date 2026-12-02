@@ -140,7 +140,7 @@ final class BandPacket {
                 || "0".equals(((String) rawEnd).trim())));
         Map<String, Object> packet = fields("dataType", type, "iosDataType", type,
                 "rawDataType", rawType, "dataTypeName", typeName, "dataEnd", dataEnd,
-                "uuid", uuid == null ? "" : uuid, "platform", "android", "rawVendorPayload", vendor);
+                "uuid", androidPeripheralUuid(uuid), "platform", "android", "rawVendorPayload", vendor);
         if (uuid != null) packet.put("address", uuid);
         if (name != null) packet.put("name", name);
         Map<String, Object> clock = fields("packetTimestamp", time, "receivedAt", time, "collectedAt", time,
@@ -179,6 +179,36 @@ final class BandPacket {
         data.putAll(clock);
         packet.put("data", data);
         return packet;
+    }
+
+    /** Creates a stable UUID-formatted public identifier while retaining the BLE address separately. */
+    static String androidPeripheralUuid(String address) {
+        if (address == null) return "";
+        String hex = address.replace(":", "").replace("-", "").trim().toUpperCase(java.util.Locale.ROOT);
+        if (!hex.matches("[0-9A-F]{12}")) return address;
+        return hex.substring(0, 8) + "-" + hex.substring(8) + "-0000-8000-00805F9B34FB";
+    }
+
+    /** Reverses androidPeripheralUuid for connect calls; raw MAC addresses remain supported. */
+    static String bluetoothAddressFromIdentifier(String identifier) {
+        if (identifier == null) return null;
+        String value = identifier.trim();
+        if (BluetoothAddress.isAddress(value)) return value.toUpperCase(java.util.Locale.ROOT);
+        String upper = value.toUpperCase(java.util.Locale.ROOT);
+        if (!upper.matches("[0-9A-F]{8}-[0-9A-F]{4}-0000-8000-00805F9B34FB")) return value;
+        String hex = upper.substring(0, 8) + upper.substring(9, 13);
+        StringBuilder address = new StringBuilder(17);
+        for (int i = 0; i < hex.length(); i += 2) {
+            if (i > 0) address.append(':');
+            address.append(hex, i, i + 2);
+        }
+        return address.toString();
+    }
+
+    private static final class BluetoothAddress {
+        static boolean isAddress(String value) {
+            return value.matches("(?i)[0-9a-f]{2}(:[0-9a-f]{2}){5}");
+        }
     }
 
     private static Map<String, Object> ppiGroup(Map<String, Object> raw) {
