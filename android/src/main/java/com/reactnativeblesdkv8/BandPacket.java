@@ -140,7 +140,7 @@ final class BandPacket {
                 || "0".equals(((String) rawEnd).trim())));
         Map<String, Object> packet = fields("dataType", type, "iosDataType", type,
                 "rawDataType", rawType, "dataTypeName", typeName, "dataEnd", dataEnd,
-                "uuid", androidPeripheralUuid(uuid), "platform", "android", "rawVendorPayload", vendor);
+                "uuid", uuid == null ? "" : uuid, "platform", "android", "rawVendorPayload", vendor);
         if (uuid != null) packet.put("address", uuid);
         if (name != null) packet.put("name", name);
         Map<String, Object> clock = fields("packetTimestamp", time, "receivedAt", time, "collectedAt", time,
@@ -222,8 +222,27 @@ final class BandPacket {
         group.put("groupCount", groupCount == null ? 0 : groupCount);
         group.put("currentIndex", currentIndex == null ? 0 : currentIndex);
         group.put("arrayPPIData", values);
-        if (date != null) group.put("date", date);
+        if (date != null) group.put("date", correctedPpiDate(String.valueOf(date)));
         return group;
+    }
+
+    private static String correctedPpiDate(String value) {
+        try {
+            DateTimeFormatter format = DateTimeFormatter.ofPattern("uuuu.MM.dd HH:mm:ss");
+            java.time.LocalDateTime parsed = java.time.LocalDateTime.parse(value, format);
+            int currentYear = java.time.LocalDate.now().getYear();
+            // Some Android vendor SDK builds return PPI history years exactly
+            // ten years ahead of the device date. Preserve plausible dates and
+            // correct only this clearly-future case; rawVendorPayload retains
+            // the original vendor value for diagnostics.
+            if (parsed.getYear() >= currentYear + 10) {
+                parsed = parsed.minusYears(10);
+                return format.format(parsed);
+            }
+        } catch (java.time.DateTimeException ignored) {
+            // Keep unknown vendor date formats unchanged.
+        }
+        return value;
     }
 
     private static String historyKey(int type) {

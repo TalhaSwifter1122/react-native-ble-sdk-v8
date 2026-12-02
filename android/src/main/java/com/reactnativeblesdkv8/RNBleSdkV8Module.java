@@ -1053,7 +1053,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         if (hadSession) {
             WritableMap payload = Arguments.createMap();
             if (connectedAddress != null) {
-                payload.putString("uuid", BandPacket.androidPeripheralUuid(connectedAddress));
+                payload.putString("uuid", connectedAddress);
                 payload.putString("address", connectedAddress);
             }
             if (connectedName != null) {
@@ -1125,7 +1125,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
 
     private void emitConnectedDevice() {
         WritableMap payload = Arguments.createMap();
-        payload.putString("uuid", BandPacket.androidPeripheralUuid(connectedAddress));
+        payload.putString("uuid", connectedAddress);
         payload.putString("address", connectedAddress);
         if (connectedName != null) {
             payload.putString("name", connectedName);
@@ -1137,7 +1137,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         WritableMap payload = Arguments.createMap();
         payload.putString("state", state);
         if (connectedAddress != null) {
-            payload.putString("uuid", BandPacket.androidPeripheralUuid(connectedAddress));
+            payload.putString("uuid", connectedAddress);
             payload.putString("address", connectedAddress);
         }
         if (connectedName != null) {
@@ -1382,7 +1382,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
 
                 WritableMap payload = Arguments.createMap();
                 payload.putString("address", address);
-                payload.putString("uuid", BandPacket.androidPeripheralUuid(address));
+                payload.putString("uuid", address);
                 payload.putString("name", name);
                 payload.putInt("rssi", result.getRssi());
                 payload.putString("platform", "android");
