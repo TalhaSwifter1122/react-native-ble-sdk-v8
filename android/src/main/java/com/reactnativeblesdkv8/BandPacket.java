@@ -260,8 +260,8 @@ final class BandPacket {
                 adjust(record, "temperature", offset(config, "temperatureOffset"));
                 break;
             case 127:
-                Object values = first(raw, "arrayPPIData", "ppiData", "PPIData", "PPI", "ppi", "RRIntervalData", "rrInterval");
-                record.put("arrayPPIData", numbers(values, false));
+                Object ppiValues = first(raw, "arrayPPIData", "ppiData", "PPIData", "PPI", "ppi", "RRIntervalData", "rrInterval");
+                record.put("arrayPPIData", numbers(ppiValues, false));
                 Object recordTime = first(raw, "Date", "date", "Time", "time", "MeasureTime", "measureTime",
                         "measurementTime", "timestamp", "StartTime", "startTime");
                 if (recordTime != null) record.putAll(fields("measurementTime", recordTime, "timestamp", recordTime,
