@@ -155,6 +155,18 @@ final class BandPacket {
             for (Object item : (List<?>) content) {
                 if (item instanceof Map) groups.add(ppiGroup(map(item)));
             }
+            // The Android vendor parser returns each PPI group as a date and
+            // ppiData list, but omits the grouping metadata found on iOS. Use
+            // the parsed record order to provide stable, zero-based indices
+            // and the number of groups in this callback. Do not substitute
+            // these fields in the raw vendor payload above.
+            int groupCount = groups.size();
+            for (int i = 0; i < groupCount; i++) {
+                groups.get(i).put("groupCount", groupCount);
+                groups.get(i).put("currentIndex", i);
+            }
+            data.put("groupCount", groupCount);
+            data.put("currentIndex", groupCount == 0 ? 0 : groupCount - 1);
             data.put("arrayPPIData", groups);
             data.putAll(clock);
             packet.put("data", data);
@@ -219,8 +231,8 @@ final class BandPacket {
         Object date = first(raw, "date", "Date", "time", "Time", "measureTime", "MeasureTime");
         Object groupCount = first(raw, "groupCount", "GroupCount", "group_count");
         Object currentIndex = first(raw, "currentIndex", "CurrentIndex", "current_index");
-        group.put("groupCount", groupCount == null ? 0 : groupCount);
-        group.put("currentIndex", currentIndex == null ? 0 : currentIndex);
+        if (groupCount != null) group.put("groupCount", groupCount);
+        if (currentIndex != null) group.put("currentIndex", currentIndex);
         group.put("arrayPPIData", values);
         if (date != null) group.put("date", correctVendorHistoryYear(date));
         return group;
