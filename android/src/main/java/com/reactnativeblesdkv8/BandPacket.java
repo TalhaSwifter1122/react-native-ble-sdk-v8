@@ -1,6 +1,7 @@
 package com.reactnativeblesdkv8;
 
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -153,7 +154,7 @@ final class BandPacket {
         if (rawType == 127 && content instanceof List) {
             List<Map<String, Object>> groups = new ArrayList<>();
             for (Object item : (List<?>) content) {
-                if (item instanceof Map) groups.add(ppiGroup(map(item)));
+                if (item instanceof Map) groups.add(ppiGroup(map(item), millis));
             }
             data.put("arrayPPIData", groups);
             data.putAll(clock);
@@ -166,7 +167,7 @@ final class BandPacket {
             if (key != null) {
                 List<Map<String, Object>> records = new ArrayList<>();
                 for (Object item : (List<?>) content) {
-                    if (item instanceof Map) records.add(historyRecord(map(item), rawType, offsets));
+                    if (item instanceof Map) records.add(historyRecord(map(item), rawType, offsets, millis));
                 }
                 data.put(key, records);
                 if (rawType == 127) normalizePpiHistory(data, records, time, local, millis);
@@ -211,7 +212,7 @@ final class BandPacket {
         }
     }
 
-    private static Map<String, Object> ppiGroup(Map<String, Object> raw) {
+    private static Map<String, Object> ppiGroup(Map<String, Object> raw, long receivedAtMs) {
         Map<String, Object> group = new LinkedHashMap<>();
         Object rawValues = first(raw, "arrayPPIData", "ppiData", "PPIData", "PPI", "ppi",
                 "RRIntervalData", "rrInterval");
@@ -219,44 +220,52 @@ final class BandPacket {
         Object date = first(raw, "date", "Date", "time", "Time", "measureTime", "MeasureTime");
         Object groupCount = first(raw, "groupCount", "GroupCount", "group_count");
         Object currentIndex = first(raw, "currentIndex", "CurrentIndex", "current_index");
-        // Android's JCV parser calls this packet sequence value
-        // "serial_number"; iOS exposes the equivalent field as
-        // "currentIndex". The E8 packet's sequence starts at one.
-        Number serialNumber = number(raw, "serial_number", "serialNumber");
-        if (groupCount != null) {
-            group.put("groupCount", groupCount);
-        } else if (serialNumber != null) {
-            group.put("groupCount", serialNumber.intValue() + 1);
-        }
-        if (currentIndex != null) {
-            group.put("currentIndex", currentIndex);
-        } else if (serialNumber != null) {
-            group.put("currentIndex", serialNumber.intValue());
-        }
+        if (groupCount != null) group.put("groupCount", groupCount);
+        if (currentIndex != null) group.put("currentIndex", currentIndex);
         group.put("arrayPPIData", values);
-        if (date != null) group.put("date", correctVendorHistoryYear(date));
+        if (date != null) group.put("date", date);
+        annotateMeasurementDate(group, date, receivedAtMs);
         return group;
     }
 
-    private static Object correctVendorHistoryYear(Object value) {
-        if (!(value instanceof String)) return value;
-        String text = (String) value;
-        java.util.regex.Matcher matcher = java.util.regex.Pattern
-                .compile("^(\\s*)(\\d{4})([./-].*)$").matcher(text);
-        if (!matcher.matches()) return value;
-        try {
-            int year = Integer.parseInt(matcher.group(2));
-            int currentYear = java.time.LocalDate.now().getYear();
-            // Android history may contain measurements logged while the band
-            // clock was ten years ahead. Correct that year only; preserve each
-            // historical date and clock field, including its time of day.
-            if (year >= currentYear + 10) {
-                return matcher.group(1) + (year - 10) + matcher.group(3);
+    /** Keep vendor time unchanged and annotate whether it is safe to use as measurement time. */
+    private static void annotateMeasurementDate(Map<String, Object> record, Object value, long receivedAtMs) {
+        record.put("measurementDateRaw", value);
+        String error = null;
+        LocalDateTime parsed = null;
+        if (!(value instanceof String) || ((String) value).trim().isEmpty()) {
+            error = "MISSING_MEASUREMENT_DATE";
+        } else {
+            java.util.regex.Matcher matcher = java.util.regex.Pattern.compile(
+                    "^(\\d{4})[./-](\\d{1,2})[./-](\\d{1,2})(?:[ T](\\d{1,2}):(\\d{1,2})(?::(\\d{1,2})(?:\\.(\\d{1,9}))?)?)?$")
+                    .matcher(((String) value).trim());
+            if (!matcher.matches()) {
+                error = "INVALID_MEASUREMENT_DATE_FORMAT";
+            } else {
+                try {
+                    int year = Integer.parseInt(matcher.group(1));
+                    int month = Integer.parseInt(matcher.group(2));
+                    int day = Integer.parseInt(matcher.group(3));
+                    int hour = matcher.group(4) == null ? 0 : Integer.parseInt(matcher.group(4));
+                    int minute = matcher.group(5) == null ? 0 : Integer.parseInt(matcher.group(5));
+                    int second = matcher.group(6) == null ? 0 : Integer.parseInt(matcher.group(6));
+                    if (year < 1) throw new java.time.DateTimeException("Year must be positive");
+                    parsed = LocalDateTime.of(year, month, day, hour, minute, second);
+                    if (matcher.group(7) != null) {
+                        String fraction = (matcher.group(7) + "000000000").substring(0, 9);
+                        parsed = parsed.withNano(Integer.parseInt(fraction));
+                    }
+                    Instant latestPlausible = Instant.ofEpochMilli(receivedAtMs).plusSeconds(24 * 60 * 60);
+                    if (parsed.atZone(ZoneId.systemDefault()).toInstant().isAfter(latestPlausible)) {
+                        error = "FUTURE_MEASUREMENT_DATE";
+                    }
+                } catch (java.time.DateTimeException | NumberFormatException exception) {
+                    error = "INVALID_MEASUREMENT_DATE";
+                }
             }
-        } catch (NumberFormatException ignored) {
-            // Leave unrecognized vendor values untouched.
         }
-        return value;
+        record.put("measurementDateValid", error == null);
+        record.put("measurementDateError", error);
     }
 
     private static String historyKey(int type) {
@@ -277,17 +286,16 @@ final class BandPacket {
         }
     }
 
-    private static Map<String, Object> historyRecord(Map<String, Object> raw, int type, Map<String, Object> config) {
+    private static Map<String, Object> historyRecord(Map<String, Object> raw, int type,
+                                                     Map<String, Object> config, long receivedAtMs) {
         Map<String, Object> record = new LinkedHashMap<>(raw);
-        Object date = first(raw, "Date", "date", "StartTime", "startTime");
-        Object correctedDate = correctVendorHistoryYear(date);
-        if (correctedDate != null) {
-            record.put("date", correctedDate);
-            record.put("startTime", correctedDate);
+        Object date = first(raw, "Date", "date", "StartTime", "startTime", "startTime_SleepData",
+                "startDate", "Time", "time", "measureTime", "MeasureTime", "measurementTime", "timestamp");
+        if (date != null) {
+            record.put("date", date);
+            record.put("startTime", date);
         }
-        for (String key : new String[] {"Date", "StartTime", "startTime", "EndTime", "endTime"}) {
-            if (record.containsKey(key)) record.put(key, correctVendorHistoryYear(record.get(key)));
-        }
+        annotateMeasurementDate(record, date, receivedAtMs);
         switch (type) {
             case 24: case 25: case 29:
                 record.putAll(fields("steps", number(raw, "Step", "KDetailMinterStep", "steps", "step"),

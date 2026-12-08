@@ -297,6 +297,8 @@ final class NativeBandUploader {
         Map<String, Object> sleep = lastRecord(data.get("arrayDetailSleepAndActivityData"));
         if (sleep.isEmpty()) sleep = map(lastRecords.get("sleep"));
         Map<String, Object> rr = map(lastRecords.get("rr"));
+        Object sleepStart = first(sleep, "startTime_SleepData", "startTime", "startDate", "date");
+        if (Boolean.FALSE.equals(sleep.get("measurementDateValid"))) sleepStart = null;
         Map<String, Object> health = fields(
                 "isSleeping", null,
                 "steps", or(number(data, "steps", "step", "stepCount", "totalSteps"), number(activity, "steps", "step"), number(mode, "steps", "step")),
@@ -313,7 +315,7 @@ final class NativeBandUploader {
                 "stress", or(number(data, "stress"), number(hrv, "stress")),
                 "sleepMinutes", number(sleep, "totalSleepTime", "sleepTotalTime", "totalMinutes"),
                 "awakeMinutes", number(sleep, "awakeDurationMinutes"),
-                "lastSleepStart", first(sleep, "startTime_SleepData", "startTime", "startDate", "date"), "sourceDataType", type);
+                "lastSleepStart", sleepStart, "sourceDataType", type);
         return fields("schemaVersion", "2.0-native", "deviceId", deviceId, "bleDeviceUuid", packet.getOrDefault("uuid", ""),
                 "timestamp", time, "packetTimestamp", time, "receivedAt", time, "sensorTimestamp", time, "collectedAt", time,
                 "timestampMs", millis, "packetTimestampMs", millis, "sensorTimestampMs", millis, "collectedAtMs", millis,

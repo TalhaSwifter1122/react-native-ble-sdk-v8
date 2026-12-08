@@ -56,6 +56,7 @@ static NSString *_pendingConnectUUID = nil;
 
     // Server-upload config (native-side, no RN fetch needed).
     BOOL _autoUploadEnabled;
+    BOOL _rawPacketLoggingEnabled;
     NSString *_uploadBaseUrl;
     NSString *_uploadAuthToken;
     NSString *_uploadDeviceId;
@@ -76,6 +77,7 @@ RCT_EXPORT_MODULE(RNBleSdkV8);
         @"BleDisconnected",
         @"BleConnectFailed",
         @"BleData",
+        @"BleRawPacket",
         @"BlePowerStateChanged",
         @"BleUploadStatus",
     ];
@@ -89,6 +91,7 @@ RCT_EXPORT_MODULE(RNBleSdkV8);
 - (instancetype)init {
     if (self = [super init]) {
         _autoUploadEnabled = NO;
+        _rawPacketLoggingEnabled = NO;
         _uploadBaseUrl = kDefaultUploadBaseUrl;
         _uploadAuthToken = kDefaultUploadAuthToken;
         _uploadDeviceId = kDefaultUploadDeviceId;
@@ -120,6 +123,10 @@ RCT_EXPORT_METHOD(setTransformConfig:(NSDictionary *)config) {
     _totalSleepTimeOffset = [config[@"totalSleepTimeOffset"] integerValue];
     _hrvOffset            = [config[@"hrvOffset"]            integerValue];
     _stepsOffset          = [config[@"stepsOffset"]          integerValue];
+}
+
+RCT_EXPORT_METHOD(setRawPacketLoggingEnabled:(BOOL)enabled) {
+    _rawPacketLoggingEnabled = enabled;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -486,6 +493,19 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
  * 4. Emit the transformed payload to JS as a BleData event
  */
 - (void)BleCommunicateWithPeripheral:(CBPeripheral *)peripheral data:(NSData *)data {
+    if (_rawPacketLoggingEnabled && data.length > 0) {
+        const unsigned char *bytes = data.bytes;
+        NSMutableString *rawHex = [NSMutableString stringWithCapacity:data.length * 2];
+        for (NSUInteger i = 0; i < data.length; i++) [rawHex appendFormat:@"%02X", bytes[i]];
+        NSString *receivedAt = [self isoTimestampNow];
+        [self sendEventWithName:@"BleRawPacket" body:@{
+            @"uuid": peripheral.identifier.UUIDString ?: (_activeDeviceUUID ?: @""),
+            @"platform": @"ios",
+            @"receivedAt": receivedAt,
+            @"receivedAtMs": [self epochMillisecondsNow],
+            @"rawHex": rawHex,
+        }];
+    }
     DeviceData_V8 *deviceData = [[BleSDK_V8 sharedManager] DataParsingWithData:data];
     if (!deviceData) return;
 
@@ -640,6 +660,7 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
             break;
     }
 
+    [self annotateHistoryDatesInData:mutableDic collectedAtMs:packetTimestampMs];
     payload[@"data"] = mutableDic;
     [self sendEventWithName:@"BleData" body:payload];
 
@@ -1002,7 +1023,9 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
         [self stringOrNil:blePayload[@"collectedAtLocal"]]
         ?: [self localTimestampNow];
     NSString *dataTypeName = [self dataTypeNameFromNumber:dataType];
-    NSDictionary *safePayload = [self jsonSafeDictionary:blePayload];
+    NSMutableDictionary *payloadForUpload = [blePayload mutableCopy];
+    [payloadForUpload removeObjectForKey:@"rawHex"];
+    NSDictionary *safePayload = [self jsonSafeDictionary:payloadForUpload];
     NSDictionary *safeData = [blePayload[@"data"] isKindOfClass:[NSDictionary class]]
         ? [self jsonSafeDictionary:blePayload[@"data"]]
         : @{};
@@ -1033,6 +1056,93 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
         @"data": safeData,
         @"payload": safePayload,
     };
+}
+
+- (NSDictionary *)measurementDateValidation:(id)value collectedAtMs:(NSNumber *)collectedAtMs {
+    id raw = value ?: [NSNull null];
+    if (![value isKindOfClass:[NSString class]] || [(NSString *)value length] == 0) {
+        return @{@"measurementDateRaw": raw, @"measurementDateValid": @NO,
+                 @"measurementDateError": @"MISSING_MEASUREMENT_DATE"};
+    }
+
+    NSString *source = [(NSString *)value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSRegularExpression *shape = [NSRegularExpression regularExpressionWithPattern:
+        @"^(\\d{4})[./-](\\d{1,2})[./-](\\d{1,2})(?:[ T](\\d{1,2}):(\\d{1,2})(?::(\\d{1,2})(?:\\.(\\d{1,9}))?)?)?$"
+        options:0 error:nil];
+    NSTextCheckingResult *match = [shape firstMatchInString:source options:0 range:NSMakeRange(0, source.length)];
+    NSDate *parsed = nil;
+    if (match) {
+        NSInteger (^component)(NSUInteger, NSInteger) = ^NSInteger(NSUInteger index, NSInteger fallback) {
+            NSRange range = [match rangeAtIndex:index];
+            return range.location == NSNotFound ? fallback : [[source substringWithRange:range] integerValue];
+        };
+        NSDateComponents *parts = [[NSDateComponents alloc] init];
+        parts.year = component(1, 0);
+        parts.month = component(2, 0);
+        parts.day = component(3, 0);
+        parts.hour = component(4, 0);
+        parts.minute = component(5, 0);
+        parts.second = component(6, 0);
+        NSRange fractionRange = [match rangeAtIndex:7];
+        if (fractionRange.location != NSNotFound) {
+            NSString *fraction = [[source substringWithRange:fractionRange] stringByPaddingToLength:9
+                                                                                         withString:@"0"
+                                                                                    startingAtIndex:0];
+            parts.nanosecond = (NSInteger)[fraction substringToIndex:9].integerValue;
+        }
+        NSCalendar *calendar = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+        calendar.timeZone = [NSTimeZone localTimeZone];
+        if (parts.year > 0) parsed = [calendar dateFromComponents:parts];
+        if (parsed) {
+            NSDateComponents *roundTrip = [calendar components:NSCalendarUnitYear | NSCalendarUnitMonth |
+                NSCalendarUnitDay | NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond fromDate:parsed];
+            if (roundTrip.year != parts.year || roundTrip.month != parts.month || roundTrip.day != parts.day ||
+                roundTrip.hour != parts.hour || roundTrip.minute != parts.minute || roundTrip.second != parts.second) {
+                parsed = nil;
+            }
+        }
+    }
+    NSString *error = nil;
+    if (!parsed) {
+        error = match ? @"INVALID_MEASUREMENT_DATE" : @"INVALID_MEASUREMENT_DATE_FORMAT";
+    } else if ([parsed timeIntervalSince1970] > [collectedAtMs doubleValue] / 1000.0 + 24.0 * 60.0 * 60.0) {
+        error = @"FUTURE_MEASUREMENT_DATE";
+    }
+    return @{@"measurementDateRaw": raw,
+             @"measurementDateValid": @(error == nil),
+             @"measurementDateError": error ?: [NSNull null]};
+}
+
+- (void)annotateHistoryDatesInData:(NSMutableDictionary *)data collectedAtMs:(NSNumber *)collectedAtMs {
+    NSArray<NSString *> *arrayKeys = @[
+        @"arrayTotalActivityData", @"arrayDetailActivityData", @"arrayDetailSleepData",
+        @"arrayContinuousHR", @"arraySingleHR", @"arrayActivityModeData", @"arrayHRVData",
+        @"arrayManualSpo2Data", @"arrayAutomaticSpo2Data", @"arrayTemperatureData",
+        @"arrayDetailSleepAndActivityData", @"arrayPPIData"
+    ];
+    NSArray<NSString *> *dateKeys = @[
+        @"date", @"Date", @"startTime", @"StartTime", @"startDate",
+        @"startTime_SleepData", @"measurementTime", @"timestamp", @"time", @"Time"
+    ];
+    for (NSString *arrayKey in arrayKeys) {
+        NSArray *records = [data[arrayKey] isKindOfClass:[NSArray class]] ? data[arrayKey] : nil;
+        if (!records) continue;
+        NSMutableArray *annotated = [NSMutableArray arrayWithCapacity:records.count];
+        for (id item in records) {
+            if (![item isKindOfClass:[NSDictionary class]]) {
+                [annotated addObject:item];
+                continue;
+            }
+            NSMutableDictionary *record = [item mutableCopy];
+            id date = nil;
+            for (NSString *key in dateKeys) {
+                if (record[key] && record[key] != [NSNull null]) { date = record[key]; break; }
+            }
+            [record addEntriesFromDictionary:[self measurementDateValidation:date collectedAtMs:collectedAtMs]];
+            [annotated addObject:record];
+        }
+        data[arrayKey] = annotated;
+    }
 }
 
 - (id)valueOrNull:(id)value {
@@ -1171,6 +1281,10 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
         ?: [self stringOrNil:sleep[@"startTime"]]
         ?: [self stringOrNil:sleep[@"startDate"]]
         ?: [self stringOrNil:sleep[@"date"]];
+    if ([sleep[@"measurementDateValid"] respondsToSelector:@selector(boolValue)] &&
+        ![sleep[@"measurementDateValid"] boolValue]) {
+        sleepStart = nil;
+    }
 
     return @{
         @"isSleeping": [NSNull null],

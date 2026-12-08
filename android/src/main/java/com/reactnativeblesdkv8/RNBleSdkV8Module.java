@@ -168,6 +168,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
     private final ReactApplicationContext reactContext;
     private final NativeBandUploader uploader;
     private volatile Map<String, Object> transformConfig = java.util.Collections.emptyMap();
+    private volatile boolean rawPacketLoggingEnabled;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final java.util.concurrent.ThreadPoolExecutor packetWorker = new java.util.concurrent.ThreadPoolExecutor(
             1, 1, 0, java.util.concurrent.TimeUnit.MILLISECONDS,
@@ -790,6 +791,11 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
     }
 
     @ReactMethod
+    public void setRawPacketLoggingEnabled(boolean enabled) {
+        rawPacketLoggingEnabled = enabled;
+    }
+
+    @ReactMethod
     public void configureServerUpload(ReadableMap config) {
         if (config != null) uploader.configure(config.toHashMap());
     }
@@ -869,6 +875,12 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         if (gatt != bluetoothGatt || disconnecting) return;
         uploader.autoUpload(packet);
         emitEvent("RNBleSdkV8.data", mapToWritableMap(packet));
+    }
+
+    private static String hex(byte[] bytes) {
+        StringBuilder out = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) out.append(String.format(Locale.ROOT, "%02X", value & 0xff));
+        return out.toString();
     }
 
     // ── Native helpers ───────────────────────────────────────────────────────
@@ -1479,6 +1491,16 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         String name = connectedName;
         long receivedAt = System.currentTimeMillis();
         byte[] packet = value.clone();
+        if (rawPacketLoggingEnabled) {
+            WritableMap raw = Arguments.createMap();
+            raw.putString("uuid", address == null ? "" : address);
+            raw.putString("name", name == null ? "" : name);
+            raw.putString("platform", "android");
+            raw.putString("receivedAt", BandPacket.timestamp(receivedAt));
+            raw.putDouble("receivedAtMs", receivedAt);
+            raw.putString("rawHex", hex(packet));
+            mainHandler.post(() -> emitEvent("RNBleSdkV8.rawPacket", raw));
+        }
         try {
             packetWorker.execute(() -> {
                 if (gatt != bluetoothGatt) return;

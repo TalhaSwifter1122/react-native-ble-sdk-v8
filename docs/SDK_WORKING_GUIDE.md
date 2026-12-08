@@ -243,6 +243,20 @@ JS: getSleepHistory(0)
 
 Important: most command functions do not directly return the final data. They send a command, and the response arrives later through the `BleEvents.DATA` event.
 
+History records preserve their source timestamp and add `measurementDateRaw`,
+`measurementDateValid`, and `measurementDateError`. The wrapper does not
+rewrite future years. It marks unparseable calendar values and dates more than
+24 hours after packet receipt as invalid/suspicious. A flagged sleep timestamp
+is excluded from `healthStatus.lastSleepStart`; the record remains in `data`.
+Packet receipt time is not a substitute for the measurement time.
+
+`setRawPacketLoggingEnabled(true)` emits each received BLE notification as a
+separate `BleEvents.RAW_PACKET` event with `rawHex`, device UUID, and receipt
+time. It is opt-in and should be disabled after capture. Raw bytes are not
+added to parsed data or native backend uploads. The vendor should decode a
+capture because notifications are not guaranteed to map one-to-one to parsed
+history records.
+
 ## 9. Data Payload Shape
 
 Each `BleData` payload is built in `ios/RNBleSdkV8.m`:

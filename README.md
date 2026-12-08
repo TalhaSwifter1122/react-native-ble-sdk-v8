@@ -256,6 +256,7 @@ Mental wellness note:
 | `BleEvents.DISCONNECTED` | `connected: false`, `error?` | Device disconnected |
 | `BleEvents.CONNECT_FAILED` | `error` | Connection attempt failed |
 | `BleEvents.DATA` | `dataType`, `dataEnd`, `data` | Parsed device data |
+| `BleEvents.RAW_PACKET` | `uuid`, `receivedAt`, `rawHex` | Opt-in BLE notification capture for diagnostics |
 | `BleEvents.BLE_STATE_CHANGED` | `state` | Bluetooth power state |
 
 To retrieve device version and any model number reported by the firmware, call
@@ -263,6 +264,21 @@ To retrieve device version and any model number reported by the firmware, call
 `BleEvents.DATA` event. When a model value is present in the native payload, the
 JS bridge exposes it as the top-level string `payload.modelNumber`; the vendor
 firmware must provide that value for it to be available.
+
+History records expose `measurementDateRaw`, `measurementDateValid`, and
+`measurementDateError`. The wrapper preserves the vendor date string and does
+not guess a replacement year. Dates are flagged when they cannot be parsed as a
+calendar date or when they are more than 24 hours after the packet receive
+time. A flagged sleep date is reported as `healthStatus.lastSleepStart: null`;
+the source record remains available in `data` for diagnosis. Do not use the
+packet receive timestamp as a substitute measurement time.
+
+For vendor diagnostics, call `setRawPacketLoggingEnabled(true)` and subscribe
+to `BleEvents.RAW_PACKET`; each event contains the received notification bytes
+as `rawHex`, plus its receipt time and device UUID. Turn capture off after
+collecting the needed example. Raw bytes are not added to data packets or
+native backend uploads. A notification may be a fragment or may not correspond
+one-to-one to a parsed history record, so use vendor tooling to decode captures.
 
 ---
 
@@ -297,6 +313,7 @@ applied in the native bridge layer **before** the data reaches JavaScript.
 | `getPersonalInfo()` | Read personal info (age, height, weight…) |
 | `getBatteryLevel()` | Read battery % |
 | `getDeviceVersion()` | Read firmware version |
+| `setRawPacketLoggingEnabled(enabled)` | Opt in to `BleEvents.RAW_PACKET` for protocol diagnostics |
 | `getStepGoal()` | Read daily step goal |
 | `getSleepHistory(mode, date?)` | Fetch sleep records |
 | `getSleepAndActivityHistory(mode, date?)` | Fetch combined sleep+activity |

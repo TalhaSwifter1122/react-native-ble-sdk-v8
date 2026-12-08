@@ -57,6 +57,7 @@ const androidEvents = {
     BleConnectFailed: 'RNBleSdkV8.error',
     BleData: 'RNBleSdkV8.data',
     BlePowerStateChanged: 'RNBleSdkV8.state',
+    BleRawPacket: 'RNBleSdkV8.rawPacket',
 };
 
 const eventEmitter = new NativeEventEmitter(RNBleSdkV8);
@@ -77,6 +78,8 @@ export const BleEvents = {
     CONNECT_FAILED: 'BleConnectFailed',
     /** Parsed device data arrived (all types) */
     DATA: 'BleData',
+    /** Opt-in raw BLE notification capture for protocol diagnostics. */
+    RAW_PACKET: 'BleRawPacket',
     /** BLE state changed (poweredOn / poweredOff / etc.) */
     BLE_STATE_CHANGED: 'BlePowerStateChanged',
 };
@@ -230,6 +233,11 @@ export function setTransformConfig(config) {
     RNBleSdkV8.setTransformConfig(config || {});
 }
 
+/** Opt in to the BleEvents.RAW_PACKET diagnostic event containing BLE notification bytes. */
+export function setRawPacketLoggingEnabled(enabled) {
+    RNBleSdkV8.setRawPacketLoggingEnabled(Boolean(enabled));
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Data fetch commands
 // Each resolves with the raw NSData bytes sent to the device; the actual
@@ -364,6 +372,7 @@ export default {
     connect,
     disconnect,
     setTransformConfig,
+    setRawPacketLoggingEnabled,
     getDeviceTime,
     getPersonalInfo,
     getBatteryLevel,
