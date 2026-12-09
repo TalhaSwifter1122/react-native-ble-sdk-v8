@@ -316,13 +316,16 @@ final class NativeBandUploader {
                 "sleepMinutes", number(sleep, "totalSleepTime", "sleepTotalTime", "totalMinutes"),
                 "awakeMinutes", number(sleep, "awakeDurationMinutes"),
                 "lastSleepStart", sleepStart, "sourceDataType", type);
-        return fields("schemaVersion", "2.0-native", "deviceId", deviceId, "bleDeviceUuid", packet.getOrDefault("uuid", ""),
+        Map<String, Object> body = fields("schemaVersion", "2.0-native", "deviceId", deviceId, "bleDeviceUuid", packet.getOrDefault("uuid", ""),
                 "timestamp", time, "packetTimestamp", time, "receivedAt", time, "sensorTimestamp", time, "collectedAt", time,
                 "timestampMs", millis, "packetTimestampMs", millis, "sensorTimestampMs", millis, "collectedAtMs", millis,
                 "collectedAtLocal", packet.getOrDefault("collectedAtLocal", localTimestamp(now)),
                 "uploadedAt", timestamp(now), "uploadedAtMs", now, "dataType", type,
                 "dataTypeName", uploadTypeName(type.intValue()), "dataEnd", Boolean.TRUE.equals(packet.get("dataEnd")),
                 "healthStatus", health, "metrics", fields("records", counts), "data", data, "payload", packet);
+        Object macAddress = packet.get("macAddress");
+        if (macAddress != null) body.put("macAddress", macAddress);
+        return body;
     }
 
     private static Map<String, Object> lastRecord(Object value) {

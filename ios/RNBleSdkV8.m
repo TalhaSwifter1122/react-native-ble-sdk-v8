@@ -1036,6 +1036,7 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
         @"schemaVersion": @"2.0-native",
         @"deviceId": _uploadDeviceId ?: @"",
         @"bleDeviceUuid": [self stringOrNil:blePayload[@"uuid"]] ?: @"",
+        @"macAddress": [self stringOrNil:blePayload[@"macAddress"]] ?: @"",
         @"timestamp": packetTimestamp,
         @"packetTimestamp": packetTimestamp,
         @"receivedAt": packetTimestamp,
