@@ -56,7 +56,11 @@ final class BandPacket {
     }
 
     static String localTimestamp(long millis) {
-        return LOCAL.withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(millis));
+        return localTimestamp(millis, ZoneId.systemDefault());
+    }
+
+    private static String localTimestamp(long millis, ZoneId zone) {
+        return LOCAL.withZone(zone).format(Instant.ofEpochMilli(millis));
     }
 
     static Map<String, Object> fields(Object... pairs) {
@@ -131,14 +135,13 @@ final class BandPacket {
     }
 
     static Map<String, Object> normalize(Map<String, Object> vendor, int rawType, int type, String typeName,
-                                        String uuid, String name, long millis, Map<String, Object> offsets) {
+                                        String uuid, String name, long millis, Map<String, Object> offsets, ZoneId zone) {
         String time = timestamp(millis);
-        String local = localTimestamp(millis);
+        String local = localTimestamp(millis, zone);
         Object rawEnd = first(vendor, "End", "dataEnd", "DataEnd");
-        boolean dataEnd = rawEnd == null || !Boolean.FALSE.equals(rawEnd)
-                && !(rawEnd instanceof Number && ((Number) rawEnd).intValue() == 0)
-                && !(rawEnd instanceof String && ("false".equalsIgnoreCase(((String) rawEnd).trim())
-                || "0".equals(((String) rawEnd).trim())));
+        Boolean end = historyEnd(rawEnd);
+        boolean history = historyKey(rawType) != null;
+        boolean dataEnd = end != null ? end : !history;
         Map<String, Object> packet = fields("dataType", type, "iosDataType", type,
                 "rawDataType", rawType, "dataTypeName", typeName, "dataEnd", dataEnd,
                 "uuid", uuid == null ? "" : uuid, "platform", "android", "rawVendorPayload", vendor);
@@ -150,11 +153,14 @@ final class BandPacket {
         packet.putAll(fields("timestamp", time, "sensorTimestamp", time, "sensorTimestampMs", millis));
 
         Object content = first(vendor, "Data", "dicData");
+        if (history) {
+            packet.put("historyStatus", end == null ? "UNKNOWN" : end ? "COMPLETED" : "MORE_DATA");
+        }
         Map<String, Object> data = new LinkedHashMap<>(map(content));
         if (rawType == 127 && content instanceof List) {
             List<Map<String, Object>> groups = new ArrayList<>();
             for (Object item : (List<?>) content) {
-                if (item instanceof Map) groups.add(ppiGroup(map(item), millis));
+                if (item instanceof Map) groups.add(ppiGroup(map(item), millis, zone));
             }
             data.put("arrayPPIData", groups);
             data.putAll(clock);
@@ -167,7 +173,7 @@ final class BandPacket {
             if (key != null) {
                 List<Map<String, Object>> records = new ArrayList<>();
                 for (Object item : (List<?>) content) {
-                    if (item instanceof Map) records.add(historyRecord(map(item), rawType, offsets, millis));
+                    if (item instanceof Map) records.add(historyRecord(map(item), rawType, offsets, millis, zone));
                 }
                 data.put(key, records);
                 if (rawType == 127) normalizePpiHistory(data, records, time, local, millis);
@@ -212,7 +218,7 @@ final class BandPacket {
         }
     }
 
-    private static Map<String, Object> ppiGroup(Map<String, Object> raw, long receivedAtMs) {
+    private static Map<String, Object> ppiGroup(Map<String, Object> raw, long receivedAtMs, ZoneId zone) {
         Map<String, Object> group = new LinkedHashMap<>();
         Object rawValues = first(raw, "arrayPPIData", "ppiData", "PPIData", "PPI", "ppi",
                 "RRIntervalData", "rrInterval");
@@ -224,12 +230,12 @@ final class BandPacket {
         if (currentIndex != null) group.put("currentIndex", currentIndex);
         group.put("arrayPPIData", values);
         if (date != null) group.put("date", date);
-        annotateMeasurementDate(group, date, receivedAtMs);
+        annotateMeasurementDate(group, date, receivedAtMs, zone);
         return group;
     }
 
     /** Keep vendor time unchanged and annotate whether it is safe to use as measurement time. */
-    private static void annotateMeasurementDate(Map<String, Object> record, Object value, long receivedAtMs) {
+    private static void annotateMeasurementDate(Map<String, Object> record, Object value, long receivedAtMs, ZoneId zone) {
         record.put("measurementDateRaw", value);
         String error = null;
         LocalDateTime parsed = null;
@@ -256,7 +262,9 @@ final class BandPacket {
                         parsed = parsed.withNano(Integer.parseInt(fraction));
                     }
                     Instant latestPlausible = Instant.ofEpochMilli(receivedAtMs).plusSeconds(24 * 60 * 60);
-                    if (parsed.atZone(ZoneId.systemDefault()).toInstant().isAfter(latestPlausible)) {
+                    if (zone.getRules().getValidOffsets(parsed).isEmpty()) {
+                        error = "INVALID_MEASUREMENT_DATE";
+                    } else if (parsed.atZone(zone).toInstant().isAfter(latestPlausible)) {
                         error = "FUTURE_MEASUREMENT_DATE";
                     }
                 } catch (java.time.DateTimeException | NumberFormatException exception) {
@@ -268,7 +276,23 @@ final class BandPacket {
         record.put("measurementDateError", error);
     }
 
-    private static String historyKey(int type) {
+    static Boolean historyEnd(Object value) {
+        if (value instanceof Boolean) return (Boolean) value;
+        if (value instanceof Number) {
+            double flag = ((Number) value).doubleValue();
+            if (flag == 1) return true;
+            if (flag == 0) return false;
+            return null;
+        }
+        if (value instanceof String) {
+            String flag = value.toString().trim();
+            if ("true".equalsIgnoreCase(flag) || "1".equals(flag)) return true;
+            if ("false".equalsIgnoreCase(flag) || "0".equals(flag)) return false;
+        }
+        return null;
+    }
+
+    static String historyKey(int type) {
         switch (type) {
             case 24: return "arrayTotalActivityData";
             case 25: return "arrayDetailActivityData";
@@ -287,7 +311,7 @@ final class BandPacket {
     }
 
     private static Map<String, Object> historyRecord(Map<String, Object> raw, int type,
-                                                     Map<String, Object> config, long receivedAtMs) {
+                                                     Map<String, Object> config, long receivedAtMs, ZoneId zone) {
         Map<String, Object> record = new LinkedHashMap<>(raw);
         Object date = first(raw, "Date", "date", "StartTime", "startTime", "startTime_SleepData",
                 "startDate", "Time", "time", "measureTime", "MeasureTime", "measurementTime", "timestamp");
@@ -295,7 +319,7 @@ final class BandPacket {
             record.put("date", date);
             record.put("startTime", date);
         }
-        annotateMeasurementDate(record, date, receivedAtMs);
+        annotateMeasurementDate(record, date, receivedAtMs, zone);
         switch (type) {
             case 24: case 25: case 29:
                 record.putAll(fields("steps", number(raw, "Step", "KDetailMinterStep", "steps", "step"),

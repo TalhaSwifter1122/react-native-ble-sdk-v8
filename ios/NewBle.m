@@ -13,8 +13,6 @@
 #define SEND_CHAR @"FFF6"
 #define REC_CHAR  @"FFF7"
 #define UserDefaults [NSUserDefaults standardUserDefaults]
-// writeLogs was a file-logging macro — replaced with NSLog for standalone use
-#define writeLogs(logs, fileName) NSLog(@"[BleSDK] %@", logs)
 
 @interface NewBle()<CBCentralManagerDelegate,CBPeripheralDelegate>
 {
@@ -165,13 +163,6 @@ static void (^BLE_Block_Receive)(Byte* _Nullable buf,int length);
 -(void)writeValueUI:(NSString*)serviceUUID characteristicUUID:(NSString*)characteristicUUID p:(CBPeripheral *)p data:(NSData *)data
 {
     NSString * strData = @"";
-    Byte * byte = (Byte*) data.bytes;
-    for (int i = 0 ; i< data.length; i++) {
-        strData = [strData stringByAppendingString:[NSString stringWithFormat:@"%02x ",byte[i]]];
-    }
-    strData = [@"Send:" stringByAppendingString:[NSString stringWithFormat:@"(lenght:%d)-%@",(int)data.length,strData]];
-    writeLogs(strData, @"Ble SDK Demo Log.txt");
-  
     CBService * service  = [self FindServiceFromUUID:serviceUUID Peripheral:p];
     if(!service)
     {
@@ -186,31 +177,14 @@ static void (^BLE_Block_Receive)(Byte* _Nullable buf,int length);
     }
     [p writeValue:data forCharacteristic:characteristic type:CBCharacteristicWriteWithoutResponse];  //ISSC
 }
--(void)writeValue:(NSString*)serviceUUID characteristicUUID:(NSString*)characteristicUUID p:(CBPeripheral *)p data:(NSData *)data
+-(BOOL)writeValue:(NSString*)serviceUUID characteristicUUID:(NSString*)characteristicUUID p:(CBPeripheral *)p data:(NSData *)data
 {
-     NSString * strData = @"";
-    Byte * byte = (Byte*) data.bytes;
-    for (int i = 0 ; i< data.length; i++) {
-//        NSLog(@"buf[0] = %02x",byte[0]);
-        strData = [strData stringByAppendingString:[NSString stringWithFormat:@"%02x ",byte[i]]];
-    }
-  
-     strData = [@"Send:" stringByAppendingString:[NSString stringWithFormat:@"(lenght:%d)-%@",(int)data.length,strData]];
-     writeLogs(strData, @"Ble SDK Demo.txt");
-    
-    CBService * service  = [self FindServiceFromUUID:serviceUUID Peripheral:p];
-    if(!service)
-    {
-        NSLog(@"Could not find service with UUID %@ on peripheral",serviceUUID);
-        return;
-    }
-    CBCharacteristic * characteristic = [self findCharacteristicFromUUID:characteristicUUID service:service];
-    if(!characteristic)
-    {
-        NSLog(@"Could not find characteristic with UUID %@ on service with UUID %@ on peripheral",serviceUUID,characteristicUUID);
-        return;
-    }
-    [p writeValue:data forCharacteristic:characteristic type:CBCharacteristicWriteWithResponse];  //ISSC
+    CBService *service = [self FindServiceFromUUID:serviceUUID Peripheral:p];
+    CBCharacteristic *characteristic = [self findCharacteristicFromUUID:characteristicUUID service:service];
+    if (p.state != CBPeripheralStateConnected || data.length == 0 ||
+        !(characteristic.properties & CBCharacteristicPropertyWrite)) return NO;
+    [p writeValue:data forCharacteristic:characteristic type:CBCharacteristicWriteWithResponse];
+    return YES;
 }
 
 
@@ -255,7 +229,7 @@ static void (^BLE_Block_Receive)(Byte* _Nullable buf,int length);
         return;
     }
    [p setNotifyValue:on forCharacteristic:characteristic];
-   [self.delegate EnableCommunicate];
+
 }
 
 
@@ -371,8 +345,6 @@ static void (^BLE_Block_Receive)(Byte* _Nullable buf,int length);
 - (void)centralManager:(CBCentralManager *)central didDisconnectPeripheral:(CBPeripheral *)peripheral error:(nullable NSError *)error
 {
     
-    NSString * strError = [NSString stringWithFormat:@"设备%@蓝牙断开连接:%@",peripheral.name,error.description];
-    writeLogs(strError, @"Ble SDK Demo.txt");
     BOOL shouldReconnect = (error != nil &&
                             _allowAutoReconnect &&
                             activityPeripheral &&
@@ -419,35 +391,36 @@ static void (^BLE_Block_Receive)(Byte* _Nullable buf,int length);
 }
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverCharacteristicsForService:(CBService *)service error:(nullable NSError *)error
 {
-    if([service isEqual:peripheral.services.lastObject])
-        [self enable];
-    
+    if (peripheral != activityPeripheral || ![service.UUID.UUIDString isEqualToString:SERVICE]) return;
+    if (error || ![self findCharacteristicFromUUID:SEND_CHAR service:service] ||
+        ![self findCharacteristicFromUUID:REC_CHAR service:service]) {
+        [self.delegate notificationFailed:peripheral];
+        return;
+    }
+    [self enable];
 }
 - (void)peripheral:(CBPeripheral *)peripheral didUpdateValueForCharacteristic:(CBCharacteristic *)characteristic error:(nullable NSError *)error
 {
-//    NSLog(@"characteristic.value --- : %@",characteristic.value);
-    NSString * strUUID = characteristic.UUID.UUIDString;
-    if([strUUID isEqualToString:REC_CHAR])
-    {
-        Byte *byte = (Byte *)[characteristic.value bytes];
-        NSString * strData = @"";
-        for (int i = 0 ; i< characteristic.value.length; i++) {
-            strData = [strData stringByAppendingString:[NSString stringWithFormat:@"%02x ",byte[i]]];
-        }
-        strData = [@"Receive:" stringByAppendingString:[NSString stringWithFormat:@"(lenght:%d) %@",(int)characteristic.value.length,strData]];
-         writeLogs(strData, @"Ble SDK Demo.txt");
-        [self.delegate BleCommunicateWithPeripheral:peripheral data:characteristic.value];
-        
+    if (peripheral != activityPeripheral || ![characteristic.UUID.UUIDString isEqualToString:REC_CHAR]) return;
+    if (error || !characteristic.value) {
+        [self.delegate notificationFailed:peripheral];
+        return;
     }
-   
+    [self.delegate BleCommunicateWithPeripheral:peripheral data:characteristic.value];
 }
- - (void)peripheral:(CBPeripheral *)peripheral didWriteValueForCharacteristic:(CBCharacteristic *)characteristic error:(nullable NSError *)error
+
+- (void)peripheral:(CBPeripheral *)peripheral didWriteValueForCharacteristic:(CBCharacteristic *)characteristic error:(nullable NSError *)error
 {
-    
+    if ([characteristic.UUID.UUIDString isEqualToString:SEND_CHAR]) {
+        [self.delegate commandWriteCompleted:peripheral error:error];
+    }
 }
+
 - (void)peripheral:(CBPeripheral *)peripheral didUpdateNotificationStateForCharacteristic:(CBCharacteristic *)characteristic error:(nullable NSError *)error
 {
-    
+    if (peripheral != activityPeripheral || ![characteristic.UUID.UUIDString isEqualToString:REC_CHAR]) return;
+    if (error || !characteristic.isNotifying) [self.delegate notificationFailed:peripheral];
+    else [self.delegate EnableCommunicate];
 }
 - (void)peripheral:(CBPeripheral *)peripheral didDiscoverDescriptorsForCharacteristic:(CBCharacteristic *)characteristic error:(nullable NSError *)error
 {

@@ -1,3 +1,5 @@
+import { createHistorySync, historyDate, historyTypes } from './src/historySync';
+import { version } from './package.json';
 import { NativeModules, NativeEventEmitter, PermissionsAndroid, Platform } from 'react-native';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -80,6 +82,9 @@ export const BleEvents = {
     DATA: 'BleData',
     /** Opt-in raw BLE notification capture for protocol diagnostics. */
     RAW_PACKET: 'BleRawPacket',
+    COMMAND_STATUS: 'BleCommandStatus',
+    HISTORY_STATUS: 'BleHistoryStatus',
+    SDK_DIAGNOSTIC: 'BleSdkDiagnostic',
     /** BLE state changed (poweredOn / poweredOff / etc.) */
     BLE_STATE_CHANGED: 'BlePowerStateChanged',
 };
@@ -252,13 +257,75 @@ export function getStepGoal() { RNBleSdkV8.getStepGoal(); }
 export function getMacAddress() { RNBleSdkV8.getMacAddress(); }
 
 function callHistoryCommand(nativeMethod, mode = 0, startDate = null) {
-    let iso = startDate instanceof Date ? startDate.toISOString() : null;
-    if (iso && isAndroid) {
-        const pad = value => String(value).padStart(2, '0');
-        iso = `${startDate.getFullYear()}-${pad(startDate.getMonth() + 1)}-${pad(startDate.getDate())} ` +
-            `${pad(startDate.getHours())}:${pad(startDate.getMinutes())}:${pad(startDate.getSeconds())}`;
+    nativeMethod(mode, historyDate(startDate, isAndroid));
+}
+
+const historySync = createHistorySync({ subscribe: addBleListener, native: RNBleSdkV8, android: isAndroid });
+export const { syncHistoryByType, syncAllHistory, cancelHistorySync } = historySync;
+
+export function getSdkVersion() { return version; }
+export function getSyncDiagnostics() { return RNBleSdkV8.getSyncDiagnostics?.() ?? Promise.resolve(null); }
+export function resetSyncDiagnostics() { RNBleSdkV8.resetSyncDiagnostics?.(); }
+
+export async function getDeviceCapabilities() {
+    const firmwareVersion = await RNBleSdkV8.getObservedFirmwareVersion?.() ?? null;
+    return {
+        // These describe the bundled SDK. Firmware support is established separately.
+        historyTypes: historyTypes.filter(type => !isAndroid || type !== 46),
+        manualSpo2: isAndroid ? 'UNAVAILABLE' : 'FIRMWARE_UNVERIFIED',
+        managedHistory: typeof RNBleSdkV8.requestHistoryPage === 'function',
+        monitoringRead: typeof RNBleSdkV8.getMonitoringConfigurationNative === 'function',
+        firmwareVersion,
+        firmwareSupport: 'UNVERIFIED',
+    };
+}
+
+const monitoringTypes = { heartRate: 1, spo2: 2, temperature: 3, hrv: 4 };
+let pendingMonitoring = false;
+let monitoringSequence = 0;
+
+/** Reads one monitoring configuration. Does not set or enable monitoring. */
+export async function getMonitoringConfiguration(sensor) {
+    if (!Object.prototype.hasOwnProperty.call(monitoringTypes, sensor)) return { sensor, status: 'UNSUPPORTED' };
+    if (typeof RNBleSdkV8.getMonitoringConfigurationNative !== 'function') return { sensor, status: 'UNAVAILABLE' };
+    if (pendingMonitoring) return { sensor, status: 'FAILED', reason: 'MONITORING_BUSY' };
+    pendingMonitoring = true;
+    try {
+        return await new Promise(resolve => {
+            const requestId = `monitoring-${Date.now()}-${++monitoringSequence}`;
+            let settings;
+            const finish = result => {
+                clearTimeout(timer);
+                data.remove();
+                status.remove();
+                resolve({ sensor, ...result });
+            };
+            const data = addBleListener(BleEvents.DATA, packet => {
+                if (packet?.requestId === requestId) settings = packet.data;
+            });
+            const status = addBleListener(BleEvents.HISTORY_STATUS, event => {
+                if (event?.requestId !== requestId) return;
+                if (event.status === 'FAILED') {
+                    finish({ status: 'FAILED', reason: event.reason });
+                    return;
+                }
+                const mode = settings?.workModel ?? settings?.workMode ?? settings?.mode;
+                const disabled = mode === 0 || mode === '0';
+                finish({ status: mode == null ? 'UNAVAILABLE' : disabled ? 'DISABLED' : 'AVAILABLE', settings });
+            });
+            const timer = setTimeout(() => {
+                finish({ status: 'FAILED', reason: 'CLIENT_TIMEOUT' });
+                try { RNBleSdkV8.cancelHistoryRequest?.(requestId); } catch { /* Bridge is unavailable. */ }
+            }, 20000);
+            try {
+                RNBleSdkV8.getMonitoringConfigurationNative(monitoringTypes[sensor], requestId);
+            } catch {
+                finish({ status: 'FAILED', reason: 'BRIDGE_FAILURE' });
+            }
+        });
+    } finally {
+        pendingMonitoring = false;
     }
-    nativeMethod(mode, iso);
 }
 
 /**
@@ -373,6 +440,14 @@ export default {
     disconnect,
     setTransformConfig,
     setRawPacketLoggingEnabled,
+    getSdkVersion,
+    getSyncDiagnostics,
+    resetSyncDiagnostics,
+    getDeviceCapabilities,
+    getMonitoringConfiguration,
+    syncHistoryByType,
+    syncAllHistory,
+    cancelHistorySync,
     getDeviceTime,
     getPersonalInfo,
     getBatteryLevel,

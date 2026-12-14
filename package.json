@@ -8,10 +8,11 @@
         "src/",
         "ios/",
         "android/",
+        "docs/SDK_DATA_RELIABILITY.md",
         "react-native-ble-sdk-v8.podspec"
     ],
     "scripts": {
-        "test": "echo \"No tests configured\""
+        "test": "node --test tests/*.test.mjs"
     },
     "keywords": [
         "react-native",

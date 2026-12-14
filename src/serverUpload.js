@@ -43,6 +43,27 @@ function _ensureNativeSupport() {
     return native;
 }
 
+function _handleUploadStatus(event) {
+    const stage = event?.stage;
+    const requestBody = event?.request?.body || null;
+    if (stage === 'request') _onUploadRequest?.(event);
+    if (stage === 'success') _onUploadSuccess?.(requestBody, event);
+    if (stage === 'error') {
+        const message = event?.message || event?.error || 'Upload failed';
+        if (_onUploadError) _onUploadError(new Error(message), requestBody, event);
+        else console.warn('[BleSDK] Upload failed:', message, '| dataType:', requestBody?.dataType);
+    }
+}
+
+function _reportSubmissionError(payload) {
+    const event = { stage: 'error', attempt: 0, retriesLeft: 0, message: 'Unable to submit native upload' };
+    for (const key of ['clientUploadId', 'clientAttemptId', 'clientSyncId']) {
+        const value = payload?.[key];
+        if (typeof value === 'string' || typeof value === 'number') event[key] = value;
+    }
+    _handleUploadStatus(event);
+}
+
 function _ensureUploadStatusListener() {
     if (_uploadStatusSubscription) return;
 
@@ -51,29 +72,7 @@ function _ensureUploadStatusListener() {
 
     const emitter = new NativeEventEmitter(native);
 
-    _uploadStatusSubscription = emitter.addListener(UPLOAD_STATUS_EVENT, event => {
-        const stage = event?.stage;
-        const requestBody = event?.request?.body || null;
-
-        if (stage === 'request') {
-            if (_onUploadRequest) _onUploadRequest(event);
-            return;
-        }
-
-        if (stage === 'success') {
-            if (_onUploadSuccess) _onUploadSuccess(requestBody, event);
-            return;
-        }
-
-        if (stage === 'error') {
-            const message = event?.message || event?.error || 'Upload failed';
-            if (_onUploadError) {
-                _onUploadError(new Error(message), requestBody, event);
-            } else {
-                console.warn('[BleSDK] Upload failed:', message, '| dataType:', requestBody?.dataType);
-            }
-        }
-    });
+    _uploadStatusSubscription = emitter.addListener(UPLOAD_STATUS_EVENT, _handleUploadStatus);
 }
 
 function _toNativeConfig(config) {
@@ -88,7 +87,11 @@ function _toNativeConfig(config) {
 }
 
 export function configureServer(config = {}) {
-    _serverConfig = { ..._serverConfig, ...config };
+    const previous = _serverConfig;
+    _serverConfig = { ...previous, ...config };
+    if (previous.deviceId !== _serverConfig.deviceId || previous.authToken !== _serverConfig.authToken) {
+        resetSleepContextState();
+    }
     _onUploadRequest = config.onRequest || _onUploadRequest;
     _onUploadSuccess = config.onSuccess || _onUploadSuccess;
     _onUploadError = config.onError || _onUploadError;
@@ -137,22 +140,54 @@ export function resetAutoUploadSleepContext() {
     resetSleepContextState();
 }
 
-export async function uploadData(blePayload) {
+// The caller owns persistence and replay. Optional config belongs to this submission only.
+export async function uploadData(blePayload, config = {}) {
     const native = _ensureNativeSupport();
     _ensureUploadStatusListener();
 
-    const payload = _serverConfig.enableSleepContext
-        ? enrichBlePayloadWithSleepContext(blePayload)
-        : blePayload;
-
-    native.configureServerUpload?.(_toNativeConfig(_serverConfig));
-    native.uploadDataNative?.(payload || {});
+    const snapshot = { ..._serverConfig, ...config };
+    try {
+        const useLiveContext = snapshot.deviceId === _serverConfig.deviceId && snapshot.authToken === _serverConfig.authToken;
+        const payload = snapshot.enableSleepContext && useLiveContext
+            ? enrichBlePayloadWithSleepContext(blePayload)
+            : blePayload;
+        const nativeConfig = _toNativeConfig(snapshot);
+        if (native.uploadDataWithConfig) {
+            native.uploadDataWithConfig(payload || {}, nativeConfig);
+        } else {
+            native.configureServerUpload?.(nativeConfig);
+            try {
+                if (!native.uploadDataNative) throw new Error('Native upload unavailable');
+                native.uploadDataNative(payload || {});
+            } finally {
+                native.configureServerUpload?.(_toNativeConfig(_serverConfig));
+            }
+        }
+    } catch (error) {
+        _reportSubmissionError(blePayload);
+        throw error;
+    }
 }
 
-export async function uploadToEndpoint(endpoint, data) {
+export async function uploadToEndpoint(endpoint, data, config = {}) {
     const native = _ensureNativeSupport();
     _ensureUploadStatusListener();
 
-    native.configureServerUpload?.(_toNativeConfig(_serverConfig));
-    native.uploadToEndpointNative?.(endpoint, data || {});
+    const snapshot = _toNativeConfig({ ..._serverConfig, ...config });
+    try {
+        if (native.uploadToEndpointWithConfig) {
+            native.uploadToEndpointWithConfig(endpoint, data || {}, snapshot);
+        } else {
+            native.configureServerUpload?.(snapshot);
+            try {
+                if (!native.uploadToEndpointNative) throw new Error('Native upload unavailable');
+                native.uploadToEndpointNative(endpoint, data || {});
+            } finally {
+                native.configureServerUpload?.(_toNativeConfig(_serverConfig));
+            }
+        }
+    } catch (error) {
+        _reportSubmissionError(data);
+        throw error;
+    }
 }

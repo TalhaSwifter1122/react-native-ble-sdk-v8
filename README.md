@@ -7,9 +7,9 @@ React Native SDK for the V8 BLE wearable on iOS and Android.
 ## Installation
 
 ```bash
-npm install /path/to/react-native-ble-sdk-v8
-# or from a git repo / npm registry once published:
-# npm install react-native-ble-sdk-v8
+npm install 'git+https://github.com/TalhaSwifter1122/react-native-ble-sdk-v8.git#feat/sdk-data-reliability'
+# Or install a local checkout of the feature branch.
+# npm install /path/to/react-native-ble-sdk-v8
 ```
 
 Then link the native iOS pod:
@@ -44,7 +44,6 @@ it was stopped in the meantime. Active scans expire after 20 seconds.
 import BleSdk, {
   BleEvents,
   addBleListener,
-  startAutoUpload,
 } from 'react-native-ble-sdk-v8';
 
 // 1. (Optional) Customise values BEFORE any scanning starts
@@ -67,7 +66,6 @@ const onFound = addBleListener(BleEvents.DEVICE_FOUND, device => {
 
 const onConnected = addBleListener(BleEvents.CONNECTED, () => {
   console.log('Connected!');
-  startAutoUpload();                 // native SDK posts every received packet
   BleSdk.getSleepHistory(0);          // fetch latest 50 sleep records
   BleSdk.getAutomaticSpo2History(0);  // fetch latest 50 SpO2 records
   BleSdk.setRealtimeData(true);       // start real-time step + HR stream
@@ -75,9 +73,10 @@ const onConnected = addBleListener(BleEvents.CONNECTED, () => {
 
 const onData = addBleListener(BleEvents.DATA, payload => {
   // payload.dataType  — numeric type ID (matches DATATYPE_V8 enum)
-  // payload.dataEnd   — true when the last page of data has arrived
+  // payload.dataEnd   — vendor terminal flag for history reads
+  // payload.historyStatus — explicit history packet status when available
   // payload.data      — the parsed + transformed data object
-  console.log('Data type:', payload.dataType, payload.data);
+  // Send the packet to your app's history handler or persistent outbox.
 });
 
 // Read the model number when the connected firmware includes it in its
@@ -104,12 +103,17 @@ BleSdk.startScan();
 
 ## Native Server Upload
 
-Call `configureServer()` and `startAutoUpload()` on either platform. The SDK
-posts data automatically using the same top-level `2.0-native` request format.
-The native bridge owns packet processing and HTTP on both platforms.
-Android sends on a dedicated OkHttp worker pool and reports progress through
-the same upload-status callbacks. Android requires API level 26 or later.
-Use the configured SDK uploader as the single sender for this stream.
+For BandContext, use the app's persistent outbox as the upload owner.
+`uploadData(payload, config?)` and `uploadToEndpoint(endpoint, data, config?)`
+submit one request to native HTTP. The optional config applies to that upload
+and its retries. Upload events echo `clientUploadId`, `clientAttemptId` and
+`clientSyncId` when the caller provides them. An HTTP 2xx status confirms HTTP
+acceptance. Backend acknowledgement determines when the outbox can mark a
+record committed.
+
+Native auto-upload is disabled by default. Older integrations can explicitly
+call `startAutoUpload()` when they use native auto-upload as their sender.
+Android requires API level 26 or later.
 
 Use an HTTPS endpoint for Android production builds. Android may block the
 existing HTTP demo endpoint unless the host app explicitly allows it.
@@ -156,8 +160,8 @@ with `ppi`, `rrInterval`, `measurementTime`, `collectedAt`, and
 PPI history packets (`dataType: 82`) are emitted and included by native
 auto-upload. Their normalized records are available in `data.arrayPPIData`
 and `data.arrayRRIntervalData`, with `ppi` and `rrInterval` aliases. History
-reads return up to 50 records; when the response says more data remains
-(`dataEnd: false`), call `getPPIHistory(2)` for the next page.
+reads can span multiple responses. Call `getPPIHistory(2)` for another page when
+the page reports `MORE_DATA`. Use `syncHistoryByType(82)` to opt into SDK-managed pagination.
 
 For HTTP endpoints on iOS, add an App Transport Security exception in the host
 app's `Info.plist`, or use HTTPS in production.
@@ -255,7 +259,10 @@ Mental wellness note:
 | `BleEvents.CONNECTED` | `connected: true` | Device connected and ready |
 | `BleEvents.DISCONNECTED` | `connected: false`, `error?` | Device disconnected |
 | `BleEvents.CONNECT_FAILED` | `error` | Connection attempt failed |
-| `BleEvents.DATA` | `dataType`, `dataEnd`, `data` | Parsed device data |
+| `BleEvents.DATA` | `dataType`, `dataEnd`, `data`, `historyStatus?`, `requestId?` | Parsed device data |
+| `BleEvents.COMMAND_STATUS` | `requestId`, `dataType`, `status` | Command queue, write and response stages |
+| `BleEvents.HISTORY_STATUS` | `requestId`, `dataType`, `status`, `reason`, `records` | Page outcome or interruption |
+| `BleEvents.SDK_DIAGNOSTIC` | `platform`, `reason`, `counters` | SDK reliability counters |
 | `BleEvents.RAW_PACKET` | `uuid`, `receivedAt`, `rawHex` | Opt-in BLE notification capture for diagnostics |
 | `BleEvents.BLE_STATE_CHANGED` | `state` | Bluetooth power state |
 
@@ -320,7 +327,7 @@ applied in the native bridge layer **before** the data reaches JavaScript.
 | `getContinuousHRHistory(mode, date?)` | Fetch continuous heart rate log |
 | `getSingleHRHistory(mode, date?)` | Fetch spot heart-rate log |
 | `getAutomaticSpo2History(mode, date?)` | Fetch auto SpO2 log |
-| `getManualSpo2History(mode, date?)` | Fetch manual SpO2 log |
+| `getManualSpo2History(mode, date?)` | Fetch manual SpO₂ on iOS. Android uses the legacy automatic SpO₂ alias. |
 | `getTemperatureHistory(mode, date?)` | Fetch temperature log |
 | `getHRVHistory(mode, date?)` | Fetch HRV log |
 | `getPPIHistory(mode, date?)` | Fetch PPI log |
@@ -329,12 +336,22 @@ applied in the native bridge layer **before** the data reaches JavaScript.
 | `setRealtimeData(enabled)` | Toggle real-time step/HR streaming |
 | `ppgControl(mode, status?)` | Start / stop PPG measurement |
 | `clearAllHistoryData()` | Erase all stored records on device |
-| `configureServer(config)` | Configure SDK-owned native upload |
+| `getSdkVersion()` | Installed JS package version |
+| `getSyncDiagnostics()`, `resetSyncDiagnostics()` | Read and reset native counters |
+| `getDeviceCapabilities()` | Bundled SDK capabilities and the last observed firmware version |
+| `getMonitoringConfiguration(sensor)` | Read one automatic monitoring configuration |
+| `syncHistoryByType(type, options?)`, `syncAllHistory(options?)` | Opt into managed, read-only pagination |
+| `cancelHistorySync()` | Cancel the active managed sync |
+| `configureServer(config)` | Configure native HTTP defaults and callbacks |
 | `startAutoUpload()` | Start native auto-upload of every received BLE packet |
 | `stopAutoUpload()` | Stop native auto-upload |
 | `uploadData(payload)` | Manually upload a payload through the native SDK bridge |
 
-`mode` values: `0` = latest 50, `2` = next page, `0x99` = delete all.
+History synchronization uses mode `0` for the initial read and mode `2` for
+continuation. Mode `0x99` is an explicit legacy erase operation.
+
+See the [SDK data reliability guide](docs/SDK_DATA_RELIABILITY.md) for the
+history contract, BandContext examples, and device verification checklist.
 
 ---
 

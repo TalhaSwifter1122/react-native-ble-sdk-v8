@@ -71,8 +71,8 @@ import java.util.UUID;
  * fields so one consumer works on both platforms:
  *
  *   {
- *     dataType:      <raw Android dataType number, e.g. 27>   // backward compatible
- *     iosDataType:   <iOS-parity dataType number, e.g. 28>
+ *     dataType:      <cross-platform dataType number, e.g. 28 for continuous HR>
+ *     rawDataType:   <vendor Android dataType number, e.g. 27>
  *     dataTypeName:  <iOS-style name, e.g. "DynamicHR">
  *     dataEnd:       <boolean>
  *     data:          { ...raw parsed map, including "dataType", "End", "Data" ... }
@@ -84,8 +84,7 @@ import java.util.UUID;
  *     collectedAtLocal, rawHex, platform: "android"
  *   }
  *
- * Nothing is sent from the native side: no tokens, no endpoints, no uploader.
- * Data leaves the app only through the JS layer, exactly when the app decides.
+ * Native HTTP submission is called or enabled explicitly by the app.
  *
  * Connectivity is persistent: the band is reconnected automatically after
  * unexpected drops, Bluetooth restarts and app resume, until the app calls
@@ -169,12 +168,38 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
     private final NativeBandUploader uploader;
     private volatile Map<String, Object> transformConfig = java.util.Collections.emptyMap();
     private volatile boolean rawPacketLoggingEnabled;
+    private volatile String observedFirmware;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static final int PACKET_CAPACITY = 512;
     private final java.util.concurrent.ThreadPoolExecutor packetWorker = new java.util.concurrent.ThreadPoolExecutor(
             1, 1, 0, java.util.concurrent.TimeUnit.MILLISECONDS,
-            new java.util.concurrent.ArrayBlockingQueue<>(512),
+            new java.util.concurrent.ArrayBlockingQueue<>(PACKET_CAPACITY),
             runnable -> new Thread(runnable, "V8-band-packets"));
-    private final Queue<byte[]> commandQueue = new ArrayDeque<>();
+    private static final long HISTORY_IDLE_MS = 750;
+    private static final long HISTORY_TIMEOUT_MS = 15000;
+    private final Queue<Command> commandQueue = new ArrayDeque<>();
+    private final PacketWindow packetSlots = new PacketWindow(PACKET_CAPACITY);
+    private volatile PacketWindow.Stream packetStream = new PacketWindow.Stream();
+    private final java.util.concurrent.ConcurrentHashMap<String, Long> diagnostics =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private Command activeCommand;
+
+    private static final class Command {
+        final String id;
+        final int type;
+        final java.util.function.Supplier<byte[]> bytes;
+        long submittedAt;
+        long records;
+        String historyStatus;
+        boolean acknowledged;
+        boolean withResponse;
+
+        Command(String id, int type, java.util.function.Supplier<byte[]> bytes) {
+            this.id = id;
+            this.type = type;
+            this.bytes = bytes;
+        }
+    }
     private final Map<String, Long> seenScanDevices = new HashMap<>();
 
     private BluetoothAdapter bluetoothAdapter;
@@ -205,7 +230,10 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
     private final Runnable disconnectTimeout = this::finishUserDisconnect;
     private final Runnable reconnectTask = this::attemptReconnect;
     private final Runnable connectionTimeout = () -> failLink("Band connection timed out", true);
-    private final Runnable writeTimeout = () -> failLink("Band write timed out", true);
+    private final Runnable writeTimeout = () -> timeoutCommand("WRITE_TIMEOUT");
+    private final Runnable historyTimeout = () -> timeoutCommand("HISTORY_TIMEOUT");
+    private final Runnable historyIdle = this::finishHistoryPage;
+
     private final Runnable scanTimeout = () -> stopScanInternal(true);
     private int reconnectAttempts = 0;
     private static final long RECONNECT_BASE_DELAY_MS = 2000;
@@ -289,7 +317,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
             }
         }
         deviceFilterPatterns = cleaned.isEmpty() ? null : cleaned;
-        logNative("setDeviceFilter", "Patterns=" + deviceFilterPatterns);
+        logNative("setDeviceFilter", "Filter updated");
     }
 
     @ReactMethod
@@ -405,7 +433,6 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
             mainHandler.removeCallbacks(connectionTimeout);
             mainHandler.removeCallbacks(writeTimeout);
             notificationsReady = false;
-            packetWorker.getQueue().clear();
             try {
                 current.disconnect();
                 mainHandler.postDelayed(disconnectTimeout, 3000);
@@ -545,7 +572,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
 
     @ReactMethod
     public void getSleepHistory(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.GetDetailSleepDataWithMode((byte) mode, safeDate(dateOfLastData)));
+        enqueueHistory(27, mode, dateOfLastData, null);
     }
 
     /**
@@ -554,71 +581,153 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
      */
     @ReactMethod
     public void getSleepAndActivityHistory(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.getObtainDetailedSleepData((byte) mode, safeDate(dateOfLastData)));
+        enqueueHistory(81, mode, dateOfLastData, null);
     }
 
     /** Explicit alias of getSleepAndActivityHistory (Obtain_detailed_sleep_data). */
     @ReactMethod
     public void getObtainDetailedSleepData(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.getObtainDetailedSleepData((byte) mode, safeDate(dateOfLastData)));
+        enqueueHistory(81, mode, dateOfLastData, null);
     }
 
     @ReactMethod
     public void getTotalActivityData(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.GetTotalActivityDataWithMode((byte) mode, safeDate(dateOfLastData)));
+        enqueueHistory(25, mode, dateOfLastData, null);
     }
 
     @ReactMethod
     public void getDetailActivityData(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.GetDetailActivityDataWithMode((byte) mode, safeDate(dateOfLastData)));
+        enqueueHistory(26, mode, dateOfLastData, null);
     }
 
     @ReactMethod
     public void getContinuousHRHistory(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.GetDynamicHRWithMode((byte) mode, safeDate(dateOfLastData)));
+        enqueueHistory(28, mode, dateOfLastData, null);
     }
 
     @ReactMethod
     public void getSingleHRHistory(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.GetStaticHRWithMode((byte) mode, safeDate(dateOfLastData)));
+        enqueueHistory(29, mode, dateOfLastData, null);
     }
 
     @ReactMethod
     public void getAutomaticSpo2History(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.Oxygen_data((byte) mode, safeDate(dateOfLastData)));
+        enqueueHistory(45, mode, dateOfLastData, null);
     }
 
     /** Manual SpO2 history shares the vendor Oxygen_data stream. */
     @ReactMethod
     public void getManualSpo2History(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.Oxygen_data((byte) mode, safeDate(dateOfLastData)));
+        enqueueHistory(45, mode, dateOfLastData, null);
     }
 
     @ReactMethod
     public void getTemperatureHistory(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.GetTemperature_historyData((byte) mode, safeDate(dateOfLastData)));
+        enqueueHistory(48, mode, dateOfLastData, null);
     }
 
     @ReactMethod
     public void getHRVHistory(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.GetHRVDataWithMode((byte) mode, safeDate(dateOfLastData)));
+        enqueueHistory(41, mode, dateOfLastData, null);
     }
 
     @ReactMethod
     public void getPPIHistory(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.GetPPI((byte) mode, safeDate(dateOfLastData)));
+        enqueueHistory(82, mode, dateOfLastData, null);
     }
 
     @ReactMethod
     public void getActivityModeHistory(int mode, String dateOfLastData) {
-        queueCommand(BleSDK.GetActivityModeDataWithMode((byte) mode));
+        enqueueHistory(30, mode, dateOfLastData, null);
     }
 
     // ── Realtime / measurement commands ──────────────────────────────────────
 
     @ReactMethod
+    public void requestHistoryPage(int type, int mode, String date, String requestId) {
+        if ((mode != 0 && mode != 2) || type == 46) {
+            historyEvent(new Command(requestId, type, () -> null), "FAILED", "INVALID_HISTORY_REQUEST");
+            return;
+        }
+        enqueueHistory(type, mode, date, requestId);
+    }
+
+    private void enqueueHistory(int type, int mode, String date, String requestId) {
+        enqueue(new Command(requestId == null ? UUID.randomUUID().toString() : requestId,
+                (mode & 0xff) == 0x99 ? -1 : type, () -> historyBytes(type, mode, date)));
+    }
+
+    private byte[] historyBytes(int type, int mode, String date) {
+        switch (type) {
+            case 27: return BleSDK.GetDetailSleepDataWithMode((byte) mode, safeDate(date));
+            case 81: return BleSDK.getObtainDetailedSleepData((byte) mode, safeDate(date));
+            case 25: return BleSDK.GetTotalActivityDataWithMode((byte) mode, safeDate(date));
+            case 26: return BleSDK.GetDetailActivityDataWithMode((byte) mode, safeDate(date));
+            case 28: return BleSDK.GetDynamicHRWithMode((byte) mode, safeDate(date));
+            case 29: return BleSDK.GetStaticHRWithMode((byte) mode, safeDate(date));
+            case 45: return BleSDK.Oxygen_data((byte) mode, safeDate(date));
+            case 48: return BleSDK.GetTemperature_historyData((byte) mode, safeDate(date));
+            case 41: return BleSDK.GetHRVDataWithMode((byte) mode, safeDate(date));
+            case 82: return BleSDK.GetPPI((byte) mode, safeDate(date));
+            case 30: return BleSDK.GetActivityModeDataWithMode((byte) mode);
+            default: return null;
+        }
+    }
+
+    @ReactMethod
+    public void getMonitoringConfigurationNative(int type, String requestId) {
+        AutoMode mode;
+        switch (type) {
+            case 1: mode = AutoMode.AutoHeartRate; break;
+            case 2: mode = AutoMode.AutoSpo2; break;
+            case 3: mode = AutoMode.AutoTemp; break;
+            case 4: mode = AutoMode.AutoHrv; break;
+            default: return;
+        }
+        enqueue(new Command(requestId, 16, () -> BleSDK.GetAutomatic(mode)));
+    }
+
+    @ReactMethod
+    public void cancelHistoryRequest(String requestId) {
+        mainHandler.post(() -> {
+            if (activeCommand != null && activeCommand.id.equals(requestId)) {
+                diagnostic("CANCELLED");
+                abortCommands("CANCELLED");
+                failLink("Band history request cancelled", true);
+            } else {
+                commandQueue.removeIf(command -> {
+                    if (!command.id.equals(requestId)) return false;
+                    historyEvent(command, "FAILED", "CANCELLED");
+                    return true;
+                });
+            }
+        });
+    }
+
+    @ReactMethod
+    public void getSyncDiagnostics(com.facebook.react.bridge.Promise promise) {
+        promise.resolve(mapToWritableMap(new HashMap<>(diagnostics)));
+    }
+
+    @ReactMethod
+    public void getObservedFirmwareVersion(com.facebook.react.bridge.Promise promise) {
+        promise.resolve(observedFirmware);
+    }
+
+    @ReactMethod
+    public void recordHistoryRetry() {
+        count("historyRetries", 1);
+        diagnostic("COMMAND_QUEUE_RETRY");
+    }
+
+    @ReactMethod
+    public void resetSyncDiagnostics() {
+        diagnostics.clear();
+    }
+
+    @ReactMethod
     public void setRealtimeData(int enable) {
-        queueCommand(BleSDK.RealTimeStep(enable != 0, false));
+        enqueue(new Command(UUID.randomUUID().toString(), -1, () -> BleSDK.RealTimeStep(enable != 0, false)));
     }
 
     /** Mirrors iOS ppgControl:(int)ppgMode ppgStatus:(int)ppgStatus. */
@@ -820,6 +929,16 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         uploader.uploadToEndpoint(endpoint, data == null ? java.util.Collections.emptyMap() : data.toHashMap());
     }
 
+    @ReactMethod
+    public void uploadDataWithConfig(ReadableMap packet, ReadableMap config) {
+        uploader.upload(packet.toHashMap(), config.toHashMap());
+    }
+
+    @ReactMethod
+    public void uploadToEndpointWithConfig(String endpoint, ReadableMap data, ReadableMap config) {
+        uploader.uploadToEndpoint(endpoint, data.toHashMap(), config.toHashMap());
+    }
+
     @Override
     public void invalidate() {
         uploader.close();
@@ -865,14 +984,37 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
 
     // ── DataListener2301 ─────────────────────────────────────────────────────
 
-    private void deliverPacket(BluetoothGatt gatt, Map<String, Object> maps, String address, String name, long receivedAt) {
-        if (maps == null || gatt != bluetoothGatt || disconnecting) return;
-        Number vendorType = BandPacket.number(maps.get("dataType"));
-        int rawType = vendorType == null ? -1 : vendorType.intValue();
-        int type = RAW_TO_IOS_DT.getOrDefault(Integer.toString(rawType), rawType);
-        Map<String, Object> packet = BandPacket.normalize(maps, rawType, type, BandPacket.uploadTypeName(type),
-                address, name, receivedAt, transformConfig);
-        if (gatt != bluetoothGatt || disconnecting) return;
+    private void deliverPacket(BluetoothGatt gatt, PacketWindow.Stream stream,
+                               Map<String, Object> packet, long receivedNanos) {
+        if (gatt != bluetoothGatt || disconnecting || stream.isInterrupted()) {
+            count("droppedPackets", 1);
+            return;
+        }
+        int rawType = ((Number) packet.get("rawDataType")).intValue();
+        if (rawType == 11) {
+            Object version = BandPacket.map(packet.get("data")).get("deviceVersion");
+            if (version instanceof String) observedFirmware = (String) version;
+        }
+        String key = BandPacket.historyKey(rawType);
+        Object records = key == null ? null : BandPacket.map(packet.get("data")).get(key);
+        int recordCount = records instanceof List ? ((List<?>) records).size() : 0;
+        count("recordsExtracted", recordCount);
+        Command command = activeCommand;
+        if (command != null && command.type == ((Number) packet.get("dataType")).intValue()
+                && receivedNanos >= command.submittedAt && (key != null || command.type == 16)) {
+            packet.put("requestId", command.id);
+            command.records += recordCount;
+            commandEvent(command, "RESPONSE_RECEIVED");
+            String status = command.type == 16 ? "COMPLETED" : (String) packet.get("historyStatus");
+            if (status == null) status = "UNKNOWN";
+            if ("COMPLETED".equals(status) && records instanceof List && command.records == 0) status = "EMPTY";
+            if (command.type != 16) packet.put("historyStatus", status);
+            command.historyStatus = status;
+            mainHandler.removeCallbacks(historyIdle);
+            if (!"UNKNOWN".equals(status)) {
+                mainHandler.postDelayed(historyIdle, "MORE_DATA".equals(status) ? HISTORY_IDLE_MS : 0);
+            }
+        }
         uploader.autoUpload(packet);
         emitEvent("RNBleSdkV8.data", mapToWritableMap(packet));
     }
@@ -951,6 +1093,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         mainHandler.removeCallbacks(reconnectTask);
         long delay = Math.min(RECONNECT_BASE_DELAY_MS * (1L << Math.min(reconnectAttempts, 3)), 12000);
         reconnectAttempts++;
+        count("reconnectScheduled", 1);
         mainHandler.postDelayed(reconnectTask, delay);
     }
 
@@ -980,50 +1123,116 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         }
     }
 
-    private void queueCommand(byte[] command) {
-        if (command == null || command.length == 0) {
-            return;
-        }
-        synchronized (commandQueue) {
-            commandQueue.offer(command);
-        }
+    private void count(String name, long amount) {
+        diagnostics.merge(name, amount, Long::sum);
+    }
+
+    private void diagnostic(String reason) {
+        emitEvent("BleSdkDiagnostic", mapToWritableMap(BandPacket.fields(
+                "reason", reason, "platform", "android", "counters", new HashMap<>(diagnostics))));
+    }
+
+    private void commandEvent(Command command, String status) {
+        emitEvent("BleCommandStatus", mapToWritableMap(BandPacket.fields("requestId", command.id,
+                "dataType", command.type, "status", status)));
+    }
+
+    private void historyEvent(Command command, String status, String reason) {
+        count("historyTerminalEvents", 1);
+        emitEvent("BleHistoryStatus", mapToWritableMap(BandPacket.fields("requestId", command.id,
+                "dataType", command.type, "status", status, "reason", reason, "records", command.records)));
+    }
+
+    private void abortCommands(String reason) {
+        if (activeCommand != null) failCommand(activeCommand, reason);
+        activeCommand = null;
+        Command command;
+        while ((command = commandQueue.poll()) != null) failCommand(command, reason);
+        mainHandler.removeCallbacks(historyTimeout);
+        mainHandler.removeCallbacks(historyIdle);
+    }
+
+    private void failCommand(Command command, String reason) {
+        commandEvent(command, "FAILED");
+        if (command.type >= 0) historyEvent(command, "FAILED", reason);
+    }
+
+    private void timeoutCommand(String reason) {
+        count("timeouts", 1);
+        diagnostic(reason);
+        abortCommands(reason);
+        failLink("Band command timed out", true);
+    }
+
+    private void finishHistoryPage() {
+        Command command = activeCommand;
+        if (command == null || !command.acknowledged || command.historyStatus == null
+                || packetStream.isInterrupted()) return;
+        mainHandler.removeCallbacks(historyTimeout);
+        activeCommand = null;
+        historyEvent(command, command.historyStatus, null);
         flushCommandQueue();
     }
 
-    private void flushCommandQueue() {
+    private void queueCommand(byte[] command) {
+        enqueue(new Command(UUID.randomUUID().toString(), -1, () -> command));
+    }
+
+    private void enqueue(Command command) {
+        BluetoothGatt target = bluetoothGatt;
         mainHandler.post(() -> {
-            if (bluetoothGatt == null || writeCharacteristic == null
-                    || !notificationsReady || writing) {
+            if (target != bluetoothGatt || disconnecting || target == null) {
+                failCommand(command, "DISCONNECTED");
                 return;
             }
-
-            byte[] next;
-            synchronized (commandQueue) {
-                next = commandQueue.poll();
-            }
-            if (next == null) {
+            if (commandQueue.size() >= 64) {
+                failCommand(command, "COMMAND_QUEUE_FULL");
                 return;
             }
-
-            int properties = writeCharacteristic.getProperties();
-            int writeType = (properties & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0
-                    ? BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                    : BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
-            try {
-                if (Build.VERSION.SDK_INT >= 33) {
-                    writing = bluetoothGatt.writeCharacteristic(writeCharacteristic, next, writeType)
-                            == BluetoothStatusCodes.SUCCESS;
-                } else {
-                    writeCharacteristic.setWriteType(writeType);
-                    writeCharacteristic.setValue(next);
-                    writing = bluetoothGatt.writeCharacteristic(writeCharacteristic);
-                }
-                if (writing) mainHandler.postDelayed(writeTimeout, WRITE_TIMEOUT_MS);
-                else failLink("Unable to write BLE command", true);
-            } catch (SecurityException exception) {
-                failLink("Missing Bluetooth connect permission", false);
-            }
+            commandQueue.offer(command);
+            commandEvent(command, "QUEUED");
+            flushCommandQueue();
         });
+    }
+
+    private void flushCommandQueue() {
+        if (bluetoothGatt == null || writeCharacteristic == null || disconnecting
+                || packetStream.isInterrupted() || !notificationsReady || activeCommand != null) return;
+        Command command = commandQueue.poll();
+        if (command == null) return;
+        activeCommand = command;
+        int properties = writeCharacteristic.getProperties();
+        command.withResponse = (properties & BluetoothGattCharacteristic.PROPERTY_WRITE) != 0;
+        int writeType = command.withResponse ? BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                : BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE;
+        try {
+            byte[] bytes = command.bytes.get();
+            if (bytes == null || bytes.length == 0) {
+                failCommand(command, "COMMAND_UNAVAILABLE");
+                activeCommand = null;
+                mainHandler.post(this::flushCommandQueue);
+                return;
+            }
+            command.submittedAt = android.os.SystemClock.elapsedRealtimeNanos();
+            if (Build.VERSION.SDK_INT >= 33) {
+                writing = bluetoothGatt.writeCharacteristic(writeCharacteristic, bytes, writeType)
+                        == BluetoothStatusCodes.SUCCESS;
+            } else {
+                writeCharacteristic.setWriteType(writeType);
+                writeCharacteristic.setValue(bytes);
+                writing = bluetoothGatt.writeCharacteristic(writeCharacteristic);
+            }
+        } catch (RuntimeException exception) {
+            writing = false;
+        }
+        if (!writing) {
+            abortCommands("WRITE_SUBMISSION_FAILED");
+            failLink("Unable to submit BLE command", true);
+            return;
+        }
+        commandEvent(command, "WRITE_SUBMITTED");
+        mainHandler.postDelayed(writeTimeout, WRITE_TIMEOUT_MS);
+        if (command.type >= 0) mainHandler.postDelayed(historyTimeout, HISTORY_TIMEOUT_MS);
     }
 
     private void closeGatt(boolean emitDisconnected, boolean clearSession) {
@@ -1031,6 +1240,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         mainHandler.removeCallbacks(connectionTimeout);
         mainHandler.removeCallbacks(writeTimeout);
         mainHandler.removeCallbacks(disconnectTimeout);
+        abortCommands("DISCONNECTED");
         boolean disconnectAlreadyRequested = disconnecting;
         disconnecting = false;
         pendingConnect = null;
@@ -1040,7 +1250,8 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
 
         BluetoothGatt previousGatt = bluetoothGatt;
         bluetoothGatt = null;
-        packetWorker.getQueue().clear();
+        observedFirmware = null;
+        packetStream = new PacketWindow.Stream();
         if (previousGatt != null) {
             try {
                 if (!disconnectAlreadyRequested) previousGatt.disconnect();
@@ -1401,9 +1612,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
                 }
 
                 seenScanDevices.put(address, System.currentTimeMillis());
-                logNative("scanResult",
-                        "Found device address=" + address + ", name=" + name
-                                + ", rssi=" + result.getRssi());
+                logNative("scanResult", "Found matching device");
 
                 WritableMap payload = Arguments.createMap();
                 payload.putString("address", address);
@@ -1480,46 +1689,128 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
             if (gatt != bluetoothGatt || disconnecting || !WRITE_UUID.equals(characteristic.getUuid()) || !writing) return;
             mainHandler.removeCallbacks(writeTimeout);
             writing = false;
-            if (status == BluetoothGatt.GATT_SUCCESS) flushCommandQueue();
-            else failLink("Band write failed: " + status, true);
+            Command command = activeCommand;
+            if (command == null) return;
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                abortCommands("WRITE_FAILED");
+                failLink("Band write failed: " + status, true);
+                return;
+            }
+            command.acknowledged = true;
+            commandEvent(command, command.withResponse ? "WRITE_ACKNOWLEDGED" : "WRITE_CALLBACK");
+            if (command.type < 0) {
+                activeCommand = null;
+                flushCommandQueue();
+            } else if ("COMPLETED".equals(command.historyStatus) || "EMPTY".equals(command.historyStatus)) {
+                finishHistoryPage();
+            } else if ("MORE_DATA".equals(command.historyStatus)) {
+                mainHandler.removeCallbacks(historyIdle);
+                mainHandler.postDelayed(historyIdle, HISTORY_IDLE_MS);
+            }
         }
     };
 
     private void handleNotification(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] value) {
         if (gatt != bluetoothGatt || disconnecting || !NOTIFY_UUID.equals(characteristic.getUuid()) || value == null) return;
+        PacketWindow.Stream stream = packetStream;
+        count("rawPacketsReceived", 1);
+        if (stream.isInterrupted()) {
+            count("droppedPackets", 1);
+            return;
+        }
+        if (!packetSlots.tryAcquire()) {
+            count("droppedPackets", 1);
+            invalidatePacketStream(gatt, stream, "PACKET_QUEUE_OVERFLOW");
+            return;
+        }
+        long receivedNanos = android.os.SystemClock.elapsedRealtimeNanos();
         String address = connectedAddress;
         String name = connectedName;
         long receivedAt = System.currentTimeMillis();
+        java.time.ZoneId receivedZone = java.time.ZoneId.systemDefault();
+        Map<String, Object> offsets = transformConfig;
         byte[] packet = value.clone();
-        if (rawPacketLoggingEnabled) {
-            WritableMap raw = Arguments.createMap();
-            raw.putString("uuid", address == null ? "" : address);
-            raw.putString("name", name == null ? "" : name);
-            raw.putString("platform", "android");
-            raw.putString("receivedAt", BandPacket.timestamp(receivedAt));
-            raw.putDouble("receivedAtMs", receivedAt);
-            raw.putString("rawHex", hex(packet));
-            mainHandler.post(() -> emitEvent("RNBleSdkV8.rawPacket", raw));
-        }
+        boolean capture = rawPacketLoggingEnabled;
         try {
             packetWorker.execute(() -> {
-                if (gatt != bluetoothGatt) return;
+                boolean handedOff = false;
                 try {
+                    if (gatt != bluetoothGatt || stream.isInterrupted() || disconnecting) {
+                        count("droppedPackets", 1);
+                        return;
+                    }
+                    List<Map<String, Object>> parsed = new ArrayList<>();
                     BleSDK.DataParsingWithData(packet, new DataListener2301() {
                         @Override
                         public void dataCallback(Map<String, Object> data) {
-                            deliverPacket(gatt, data, address, name, receivedAt);
+                            Number vendorType = data == null ? null : BandPacket.number(data.get("dataType"));
+                            if (vendorType == null) return;
+                            int rawType = vendorType.intValue();
+                            int type = RAW_TO_IOS_DT.getOrDefault(Integer.toString(rawType), rawType);
+                            String key = BandPacket.historyKey(rawType);
+                            Object content = BandPacket.first(data, "Data", "dicData");
+                            if (key != null && content instanceof List
+                                    && ((List<?>) content).stream().anyMatch(record -> !(record instanceof Map))) {
+                                throw new IllegalArgumentException("Invalid vendor history array");
+                            }
+                            Map<String, Object> normalized = BandPacket.normalize(data, rawType, type,
+                                    BandPacket.uploadTypeName(type), address, name, receivedAt, offsets, receivedZone);
+                            if (key != null && Boolean.TRUE.equals(normalized.get("dataEnd"))) {
+                                Object records = BandPacket.map(normalized.get("data")).get(key);
+                                boolean terminalMarker = packet.length > 1 && packet[packet.length - 1] == (byte) 0xff;
+                                if (!(records instanceof List) || (((List<?>) records).isEmpty() && !terminalMarker)) {
+                                    normalized.put("dataEnd", false);
+                                    normalized.put("historyStatus", "UNKNOWN");
+                                }
+                            }
+                            parsed.add(normalized);
                         }
 
                         @Override
                         public void dataCallback(byte[] ignored) {}
                     });
+                    count(parsed.isEmpty() ? "unparsedPackets" : "parsedPackets", 1);
+                    handedOff = mainHandler.post(() -> {
+                        try {
+                            if (capture && gatt == bluetoothGatt) {
+                                emitEvent("RNBleSdkV8.rawPacket", mapToWritableMap(BandPacket.fields(
+                                        "uuid", address, "name", name, "platform", "android", "receivedAt",
+                                        BandPacket.timestamp(receivedAt), "receivedAtMs", receivedAt, "rawHex", hex(packet))));
+                            }
+                            if (parsed.isEmpty() && gatt == bluetoothGatt && !stream.isInterrupted()) {
+                                // A raw-only callback can also be valid vendor traffic outside history.
+                                diagnostic("PACKET_WITHOUT_PARSED_DATA");
+                            }
+                            for (Map<String, Object> data : parsed) deliverPacket(gatt, stream, data, receivedNanos);
+                        } catch (RuntimeException error) {
+                            count("droppedPackets", 1);
+                            invalidatePacketStream(gatt, stream, "PACKET_DELIVERY_FAILED");
+                        } finally {
+                            packetSlots.release();
+                        }
+                    });
                 } catch (RuntimeException error) {
-                    logNative("parser", "Unable to parse band packet: " + error.getClass().getSimpleName());
+                    count("parserErrors", 1);
+                    count("droppedPackets", 1);
+                    invalidatePacketStream(gatt, stream, "PARSER_FAILURE");
+                } finally {
+                    if (!handedOff) packetSlots.release();
                 }
             });
         } catch (java.util.concurrent.RejectedExecutionException error) {
-            if (!packetWorker.isShutdown()) Log.w(TAG, "Band packet queue is full");
+            packetSlots.release();
+            count("droppedPackets", 1);
+            if (!packetWorker.isShutdown()) invalidatePacketStream(gatt, stream, "PACKET_QUEUE_OVERFLOW");
         }
+    }
+
+    private void invalidatePacketStream(BluetoothGatt gatt, PacketWindow.Stream stream, String reason) {
+        if (!stream.interrupt()) return;
+        mainHandler.post(() -> {
+            if (gatt != bluetoothGatt || stream != packetStream) return;
+            diagnostic(reason);
+            abortCommands(reason);
+            failLink("Band packet stream interrupted", true);
+        });
     }
 }

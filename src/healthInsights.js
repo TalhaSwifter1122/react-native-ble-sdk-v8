@@ -41,34 +41,35 @@ let _mentalState = {
 };
 
 function toDate(value) {
-    if (!value) return null;
-    if (value instanceof Date && !Number.isNaN(value.getTime())) return value;
+    if (value == null || value === '') return null;
+    if (value instanceof Date) return Number.isFinite(value.getTime()) ? value : null;
     if (typeof value === 'number') {
-        const d = new Date(value);
-        return Number.isNaN(d.getTime()) ? null : d;
+        const date = new Date(value);
+        return Number.isFinite(date.getTime()) ? date : null;
     }
     if (typeof value !== 'string') return null;
 
-    // 1) ISO-8601 / RFC-compatible strings
-    const iso = new Date(value);
-    if (!Number.isNaN(iso.getTime())) return iso;
-
-    // 2) Common SDK style: "yy-MM-dd HH:mm", "yyyy.MM.dd HH:mm:ss", etc.
-    const normalized = value.replace(/[/.]/g, '-').trim();
-    const sdkMatch = normalized.match(/^(\d{2}|\d{4})-(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/);
-    if (sdkMatch) {
-        const yearRaw = Number(sdkMatch[1]);
-        const year = yearRaw < 100 ? (2000 + yearRaw) : yearRaw;
-        const month = Number(sdkMatch[2]) - 1;
-        const day = Number(sdkMatch[3]);
-        const hour = Number(sdkMatch[4] || 0);
-        const minute = Number(sdkMatch[5] || 0);
-        const second = Number(sdkMatch[6] || 0);
-        const d = new Date(year, month, day, hour, minute, second);
-        return Number.isNaN(d.getTime()) ? null : d;
+    // Parse band-local wall-clock dates before the runtime's permissive string parser.
+    const match = value.trim().match(/^(\d{2}|\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,9}))?)?)?$/);
+    if (match) {
+        const [, yearText, monthText, dayText, h = '0', m = '0', s = '0', fraction = ''] = match;
+        const year = Number(yearText) + (yearText.length === 2 ? 2000 : 0);
+        const month = Number(monthText) - 1;
+        const day = Number(dayText);
+        const hour = Number(h);
+        const minute = Number(m);
+        const second = Number(s);
+        const milliseconds = Number(fraction.padEnd(3, '0').slice(0, 3));
+        const date = new Date(0);
+        date.setFullYear(year, month, day);
+        date.setHours(hour, minute, second, milliseconds);
+        if (year < 1 || date.getFullYear() !== year || date.getMonth() !== month ||
+            date.getDate() !== day || date.getHours() !== hour || date.getMinutes() !== minute ||
+            date.getSeconds() !== second) return null;
+        return date;
     }
-
-    return null;
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) ? date : null;
 }
 
 function getArray(payload, candidateKeys) {
@@ -89,11 +90,13 @@ function getSleepRecords(payload) {
 }
 
 function getRecordDate(record) {
-    return toDate(record?.date || record?.startDate || record?.startTime || null);
+    if (record?.measurementDateValid === false) return null;
+    return toDate(record?.measurementDateRaw ?? record?.date ?? record?.startDate ??
+        record?.startTime ?? record?.startTime_SleepData);
 }
 
 function isSleepingStage(stage) {
-    return Number(stage) !== SLEEP_STAGE_AWAKE;
+    return stage != null && stage !== '' && Number.isFinite(Number(stage)) && Number(stage) !== SLEEP_STAGE_AWAKE;
 }
 
 function buildSleepWindowsFromRecord(record) {

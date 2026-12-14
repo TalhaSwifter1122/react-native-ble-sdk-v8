@@ -56,12 +56,7 @@ final class NativeBandUploader {
         thread.setDaemon(true);
         return thread;
     });
-    private final OkHttpClient client = new OkHttpClient.Builder()
-            .connectTimeout(0, TimeUnit.MILLISECONDS)
-            .writeTimeout(0, TimeUnit.MILLISECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .retryOnConnectionFailure(false)
-            .build();
+    private final OkHttpClient client;
     private final Semaphore pending = new Semaphore(MAX_PENDING);
     private final Consumer<Map<String, Object>> statusListener;
     private volatile Config config = new Config(Collections.emptyMap());
@@ -69,7 +64,18 @@ final class NativeBandUploader {
     private volatile boolean closed;
 
     NativeBandUploader(Consumer<Map<String, Object>> statusListener) {
+        this(statusListener, new OkHttpClient.Builder()
+                .connectTimeout(0, TimeUnit.MILLISECONDS)
+                .writeTimeout(0, TimeUnit.MILLISECONDS)
+                .readTimeout(0, TimeUnit.MILLISECONDS)
+                .followRedirects(false)
+                .retryOnConnectionFailure(false)
+                .build());
+    }
+
+    NativeBandUploader(Consumer<Map<String, Object>> statusListener, OkHttpClient client) {
         this.statusListener = statusListener;
+        this.client = client;
         workers.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
     }
 
@@ -102,27 +108,58 @@ final class NativeBandUploader {
     }
 
     void upload(Map<String, Object> packet) {
-        Config snapshot = config;
-        submit(snapshot, snapshot.endpoint, () -> body(packet, snapshot.deviceId, System.currentTimeMillis()));
+        upload(packet, null);
+    }
+
+    void upload(Map<String, Object> packet, Map<String, Object> options) {
+        Config snapshot = options == null ? config : new Config(options);
+        submit(snapshot, snapshot.endpoint, correlation(packet),
+                () -> body(packet, snapshot.deviceId, System.currentTimeMillis()));
     }
 
     void uploadToEndpoint(String endpoint, Map<String, Object> data) {
-        if (endpoint == null || endpoint.isEmpty()) return;
-        Config snapshot = config;
-        submit(snapshot, endpoint, () -> {
+        uploadToEndpoint(endpoint, data, null);
+    }
+
+    void uploadToEndpoint(String endpoint, Map<String, Object> data, Map<String, Object> options) {
+        Config snapshot = options == null ? config : new Config(options);
+        Map<String, Object> ids = correlation(data);
+        if (endpoint == null || endpoint.trim().isEmpty()) {
+            reject(ids, "Upload endpoint is required");
+            return;
+        }
+        submit(snapshot, endpoint, ids, () -> {
             Map<String, Object> body = fields("deviceId", snapshot.deviceId, "timestamp", timestamp(System.currentTimeMillis()));
             body.putAll(data);
             return body;
         });
     }
 
-    private void submit(Config snapshot, String endpoint, Supplier<Map<String, Object>> bodyFactory) {
+    private static Map<String, Object> correlation(Map<String, Object> data) {
+        Map<String, Object> ids = fields();
+        for (String key : new String[]{"clientUploadId", "clientAttemptId", "clientSyncId"}) {
+            Object value = data.get(key);
+            if (value instanceof String || value instanceof Number) ids.put(key, value);
+        }
+        return ids;
+    }
+
+    private void reject(Map<String, Object> ids, String message) {
+        publish(fieldsWithIds(ids, 0, 0), "error", null, message);
+    }
+
+    private static Map<String, Object> fieldsWithIds(Map<String, Object> ids, int attempt, int retriesLeft) {
+        Map<String, Object> metadata = fields("attempt", attempt, "retriesLeft", retriesLeft);
+        metadata.putAll(ids);
+        return metadata;
+    }
+
+    private void submit(Config snapshot, String endpoint, Map<String, Object> ids,
+                        Supplier<Map<String, Object>> bodyFactory) {
         if (closed) return;
         String url = snapshot.baseUrl + "/" + endpoint.trim().replaceFirst("^/+", "");
         if (!pending.tryAcquire()) {
-            // Post through the bridge without serializing the packet or waiting on I/O.
-            emitStatus(fields("stage", "error", "attempt", 0, "retriesLeft", 0,
-                    "url", url, "message", "Native upload queue is full"));
+            reject(ids, "Native upload queue is full");
             return;
         }
         try {
@@ -132,30 +169,32 @@ final class NativeBandUploader {
                 try {
                     body = bodyFactory.get();
                     json = toJson(body).toString().getBytes(StandardCharsets.UTF_8);
-                } catch (JSONException | RuntimeException error) {
+                } catch (Exception error) {
                     pending.release();
-                    emitStatus(fields("stage", "error", "attempt", 0, "retriesLeft", 0,
-                            "url", url, "message", "Unable to serialize upload body"));
+                    reject(ids, "Unable to serialize upload body");
                     return;
                 }
-                attempt(snapshot, url, body, json, 1);
+                attempt(snapshot, url, body, json, ids, 1);
             });
         } catch (RejectedExecutionException ignored) {
-            pending.release(); // The React Native instance is shutting down.
+            pending.release();
+            reject(ids, "Native uploader unavailable");
         }
     }
 
-    private void attempt(Config config, String url, Map<String, Object> body, byte[] json, int attempt) {
+    private void attempt(Config config, String url, Map<String, Object> body, byte[] json, Map<String, Object> ids, int attempt) {
         if (closed) {
             pending.release();
             return;
         }
         int retriesLeft = config.retries - (attempt - 1);
-        Map<String, Object> metadata = fields("attempt", attempt, "retriesLeft", retriesLeft, "url", url,
-                "request", fields("method", "POST", "headers", fields("Content-Type", "application/json"), "body", body));
+        Map<String, Object> metadata = fieldsWithIds(ids, attempt, retriesLeft);
+        metadata.put("url", url);
+        metadata.put("request", fields("method", "POST", "headers", fields("Content-Type", "application/json"), "body", body));
         publish(metadata, "request", null, null);
         Map<String, Object> response = null;
         String failure;
+        boolean retryable = false;
         try {
             Request.Builder request = new Request.Builder().url(url)
                     .post(RequestBody.create(json, MediaType.get("application/json")));
@@ -164,32 +203,44 @@ final class NativeBandUploader {
             call.timeout().timeout(config.timeoutMs, TimeUnit.MILLISECONDS);
             try (Response result = call.execute()) {
                 int code = result.code();
+                retryable = code == 408 || code == 429 || code >= 500 && code <= 599;
                 boolean ok = result.isSuccessful();
                 Map<String, Object> headers = fields();
                 result.headers().toMultimap().forEach((name, values) -> headers.put(name, String.join(", ", values)));
                 ResponseBody resultBody = result.body();
-                Object responseBody = readResponse(resultBody == null ? null : resultBody.byteStream());
+                Object responseBody = null;
+                boolean responseBodyUnavailable = false;
+                try {
+                    responseBody = readResponse(resultBody == null ? null : resultBody.byteStream());
+                } catch (IOException error) {
+                    responseBodyUnavailable = true;
+                }
                 response = fields("ok", ok, "status", code, "statusText", result.message(),
                         "headers", headers, "body", responseBody);
+                if (responseBodyUnavailable) response.put("bodyUnavailable", true);
                 failure = ok ? null : "Server responded " + code;
             }
-        } catch (IOException | RuntimeException error) {
-            failure = error.getMessage() == null ? "Upload failed" : error.getMessage();
+        } catch (IOException error) {
+            failure = "Upload transport failed";
+            retryable = true;
+        } catch (RuntimeException error) {
+            failure = "Invalid upload request";
         }
         if (failure == null) {
             pending.release();
             publish(metadata, "success", response, null);
             return;
         }
-        if (retriesLeft > 0) {
+        if (retryable && retriesLeft > 0) {
             try {
-                workers.schedule(() -> attempt(config, url, body, json, attempt + 1), 500, TimeUnit.MILLISECONDS);
+                workers.schedule(() -> attempt(config, url, body, json, ids, attempt + 1), 500L << (attempt - 1), TimeUnit.MILLISECONDS);
                 return;
             } catch (RejectedExecutionException ignored) {
                 // The React Native instance is shutting down.
             }
         }
         pending.release();
+        metadata.put("retriesLeft", 0);
         publish(metadata, "error", response, failure);
     }
 
@@ -197,6 +248,7 @@ final class NativeBandUploader {
         Map<String, Object> event = new java.util.LinkedHashMap<>(metadata);
         event.put("stage", stage);
         if (!"request".equals(stage)) event.put("response", response);
+        if ("success".equals(stage)) event.put("deliveryStatus", "HTTP_ACCEPTED");
         if (message != null) event.put("message", message);
         emitStatus(event);
     }
@@ -362,8 +414,8 @@ final class NativeBandUploader {
             endpoint = string(options, "endpoint", DEFAULT_ENDPOINT);
             authToken = string(options, "authToken", "");
             deviceId = string(options, "deviceId", "");
-            retries = Math.max(0, or(number(options, "retryCount"), 0).intValue());
-            timeoutMs = Math.max(1000, or(number(options, "timeoutMs"), 30000).intValue());
+            retries = Math.max(0, Math.min(3, or(number(options, "retryCount"), 0).intValue()));
+            timeoutMs = Math.max(1000, Math.min(120000, or(number(options, "timeoutMs"), 30000).intValue()));
         }
 
         private static String string(Map<String, Object> options, String key, String fallback) {

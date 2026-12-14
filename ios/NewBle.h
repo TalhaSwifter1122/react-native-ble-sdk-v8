@@ -17,6 +17,8 @@
 -(void)scanWithPeripheral:(CBPeripheral*_Nonnull)peripheral advertisementData:(NSDictionary<NSString *, id> *_Nonnull)advertisementData RSSI:(NSNumber *_Nonnull)RSSI;
 -(void)ConnectFailedWithError:(nullable NSError *)error;
 -(void)EnableCommunicate;
+-(void)commandWriteCompleted:(CBPeripheral * _Nonnull)peripheral error:(nullable NSError *)error;
+-(void)notificationFailed:(CBPeripheral * _Nonnull)peripheral;
 -(void)BleCommunicateWithPeripheral:(CBPeripheral*)Peripheral data:(NSData *)data;
 /** Called whenever CBCentralManager state changes */
 -(void)CentralManagerDidUpdateState:(NSInteger)state;
@@ -81,7 +83,8 @@ NS_ASSUME_NONNULL_END
  发送数据到手环
 
  */
--(void)writeValue:(NSString*)serviceUUID characteristicUUID:(NSString*)characteristicUUID p:(CBPeripheral *)p data:(NSData *)data;
+-(BOOL)writeValue:(NSString * _Nonnull)serviceUUID characteristicUUID:(NSString * _Nonnull)characteristicUUID
+                p:(CBPeripheral * _Nullable)p data:(NSData * _Nullable)data;
 
 
 - (void)SetWeatherWithWeather:(int )weatherType CurrentTemp:(int )CurrentTemp  LowTemp:(int )LowTemp HighTemp:(int )HighTemp CityName:(NSString *)CityName  Block:(void (^_Nullable)(Byte* _Nullable buf,int length))block;

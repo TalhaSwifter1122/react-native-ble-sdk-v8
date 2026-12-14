@@ -40,6 +40,40 @@ static NSString *_nameFilter = nil;
 static NSString *_pendingConnectUUID = nil;
 
 // ─────────────────────────────────────────────────────────────────────────────
+@interface V8Command : NSObject
+@property(nonatomic, copy) NSString *requestId;
+@property(nonatomic, copy) NSData *(^build)(void);
+@property(nonatomic) NSInteger type;
+@property(nonatomic) NSUInteger records;
+@property(nonatomic) NSUInteger responseGeneration;
+@property(nonatomic) BOOL acknowledged;
+@property(nonatomic, copy) NSString *historyStatus;
+@end
+
+@implementation V8Command
+@end
+
+static NSString *V8HistoryKey(NSInteger type) {
+    switch (type) {
+        case 25: return @"arrayTotalActivityData";
+        case 26: return @"arrayDetailActivityData";
+        case 27: return @"arrayDetailSleepData";
+        case 28: return @"arrayContinuousHR";
+        case 29: return @"arraySingleHR";
+        case 30: return @"arrayActivityModeData";
+        case 41: return @"arrayHRVData";
+        case 45: return @"arrayAutomaticSpo2Data";
+        case 46: return @"arrayManualSpo2Data";
+        case 48: return @"arrayTemperatureData";
+        case 81: return @"arrayDetailSleepAndActivityData";
+        case 82: return @"arrayPPIData";
+        default: return nil;
+    }
+}
+
+@interface RNBleSdkV8 () <NSURLSessionTaskDelegate>
+@end
+
 @implementation RNBleSdkV8
 {
     // ── Transform offsets ────────────────────────────────────────────────────
@@ -63,6 +97,14 @@ static NSString *_pendingConnectUUID = nil;
     NSString *_uploadEndpoint;
     NSTimeInterval _uploadTimeoutMs;
     NSInteger _uploadRetryCount;
+    NSUInteger _pendingUploads;
+    NSUInteger _activeUploads;
+    NSMutableArray<dispatch_block_t> *_uploadJobs;
+    NSMutableArray<V8Command *> *_commands;
+    V8Command *_activeCommand;
+    NSMutableDictionary<NSString *, NSNumber *> *_diagnostics;
+    BOOL _commandLinkReady;
+    NSString *_observedFirmware;
 }
 
 RCT_EXPORT_MODULE(RNBleSdkV8);
@@ -80,16 +122,23 @@ RCT_EXPORT_MODULE(RNBleSdkV8);
         @"BleRawPacket",
         @"BlePowerStateChanged",
         @"BleUploadStatus",
+        @"BleCommandStatus",
+        @"BleHistoryStatus",
+        @"BleSdkDiagnostic",
     ];
 }
 
 + (BOOL)requiresMainQueueSetup { return YES; }
+- (dispatch_queue_t)methodQueue { return dispatch_get_main_queue(); }
 
 // Initialize CBCentralManager at module-load time, exactly like the vendor
 // demo app does in AppDelegate. This gives the manager enough time to reach
 // the poweredOn state before the user ever calls startScan from JS.
 - (instancetype)init {
     if (self = [super init]) {
+        _commands = [NSMutableArray array];
+        _uploadJobs = [NSMutableArray array];
+        _diagnostics = [NSMutableDictionary dictionary];
         _autoUploadEnabled = NO;
         _rawPacketLoggingEnabled = NO;
         _uploadBaseUrl = kDefaultUploadBaseUrl;
@@ -166,6 +215,11 @@ RCT_EXPORT_METHOD(stopScan) {
 RCT_EXPORT_METHOD(connect:(NSString *)peripheralUUID) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [NewBle sharedManager].delegate = self;
+        if (![_activeDeviceUUID isEqualToString:peripheralUUID]) {
+            _commandLinkReady = NO;
+            _observedFirmware = nil;
+            [self abortCommands:@"DEVICE_CHANGED"];
+        }
 
         // 1. Check if the peripheral is already known to CoreBluetooth
         NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:peripheralUUID];
@@ -186,6 +240,8 @@ RCT_EXPORT_METHOD(connect:(NSString *)peripheralUUID) {
 
 RCT_EXPORT_METHOD(disconnect) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        _commandLinkReady = NO;
+        [self abortCommands:@"DISCONNECTED"];
         // Stop any pending auto-connect scan initiated by connect(UUID).
         _pendingConnectUUID = nil;
         [[NewBle sharedManager] Stopscan];
@@ -196,19 +252,173 @@ RCT_EXPORT_METHOD(disconnect) {
 // ─────────────────────────────────────────────────────────────────────────────
 #pragma mark - SDK command helpers
 
-/** Sends pre-built command bytes to the connected device. */
+- (void)count:(NSString *)key amount:(NSUInteger)amount {
+    _diagnostics[key] = @([_diagnostics[key] unsignedIntegerValue] + amount);
+}
+
+- (void)diagnostic:(NSString *)reason {
+    [self sendEventWithName:@"BleSdkDiagnostic" body:@{
+        @"platform": @"ios", @"reason": reason, @"counters": [_diagnostics copy]
+    }];
+}
+
+RCT_EXPORT_METHOD(getSyncDiagnostics:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject) {
+    resolve([_diagnostics copy]);
+}
+
+RCT_EXPORT_METHOD(getObservedFirmwareVersion:(RCTPromiseResolveBlock)resolve rejecter:(RCTPromiseRejectBlock)reject) {
+    resolve(_observedFirmware ?: (id)[NSNull null]);
+}
+
+RCT_EXPORT_METHOD(recordHistoryRetry) {
+    [self count:@"historyRetries" amount:1];
+    [self diagnostic:@"COMMAND_QUEUE_RETRY"];
+}
+
+RCT_EXPORT_METHOD(resetSyncDiagnostics) {
+    [_diagnostics removeAllObjects];
+}
+
+- (void)command:(V8Command *)command status:(NSString *)status {
+    [self sendEventWithName:@"BleCommandStatus" body:@{
+        @"requestId": command.requestId, @"dataType": @(command.type), @"status": status
+    }];
+}
+
+- (void)history:(V8Command *)command status:(NSString *)status reason:(NSString *)reason {
+    [self count:@"historyTerminalEvents" amount:1];
+    [self sendEventWithName:@"BleHistoryStatus" body:@{
+        @"requestId": command.requestId, @"dataType": @(command.type), @"status": status,
+        @"reason": reason ?: (id)[NSNull null], @"records": @(command.records)
+    }];
+}
+
+- (void)failCommand:(V8Command *)command reason:(NSString *)reason {
+    [self command:command status:@"FAILED"];
+    if (command.type >= 0) [self history:command status:@"FAILED" reason:reason];
+}
+
+- (void)abortCommands:(NSString *)reason {
+    if (_activeCommand) [self failCommand:_activeCommand reason:reason];
+    _activeCommand = nil;
+    for (V8Command *command in _commands) [self failCommand:command reason:reason];
+    [_commands removeAllObjects];
+}
+
+- (void)interruptLink:(NSString *)reason {
+    _commandLinkReady = NO;
+    [self diagnostic:reason];
+    [self abortCommands:reason];
+    [[NewBle sharedManager] Disconnect];
+}
+
+- (void)finishPage:(V8Command *)command {
+    if (command != _activeCommand || !command.acknowledged || !command.historyStatus) return;
+    _activeCommand = nil;
+    [self history:command status:command.historyStatus reason:nil];
+    [self flushCommands];
+}
+
+- (void)schedulePageEnd:(V8Command *)command {
+    if (!command.acknowledged || !command.historyStatus) return;
+    NSUInteger generation = command.responseGeneration;
+    int64_t delay = [command.historyStatus isEqualToString:@"MORE_DATA"] ? 750 * NSEC_PER_MSEC : 0;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
+        if (generation == command.responseGeneration) [self finishPage:command];
+    });
+}
+
+- (void)flushCommands {
+    if (!_commandLinkReady || _activeCommand || _commands.count == 0) return;
+    V8Command *command = _commands.firstObject;
+    [_commands removeObjectAtIndex:0];
+    _activeCommand = command;
+    NewBle *transport = [NewBle sharedManager];
+    NSData *bytes = nil;
+    @try {
+        bytes = command.build();
+    } @catch (NSException *exception) {
+        [self interruptLink:@"COMMAND_BUILD_FAILED"];
+        return;
+    }
+    if (![transport writeValue:kServiceUUID characteristicUUID:kSendCharUUID p:transport.activityPeripheral data:bytes]) {
+        [self interruptLink:@"WRITE_SUBMISSION_FAILED"];
+        return;
+    }
+    [self command:command status:@"WRITE_SUBMITTED"];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (self->_activeCommand != command || command.acknowledged) return;
+        [self count:@"timeouts" amount:1];
+        [self interruptLink:@"WRITE_TIMEOUT"];
+    });
+    if (command.type >= 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (self->_activeCommand != command) return;
+            [self count:@"timeouts" amount:1];
+            [self interruptLink:@"HISTORY_TIMEOUT"];
+        });
+    }
+}
+
+- (void)enqueue:(V8Command *)command {
+    if (!_commandLinkReady || _commands.count >= 64) {
+        [self failCommand:command reason:_commandLinkReady ? @"COMMAND_QUEUE_FULL" : @"DISCONNECTED"];
+        return;
+    }
+    [_commands addObject:command];
+    [self command:command status:@"QUEUED"];
+    [self flushCommands];
+}
+
 - (void)sendData:(NSData *)data {
-    if (!data) return;
-    [[NewBle sharedManager] writeValue:kServiceUUID
-                    characteristicUUID:kSendCharUUID
-                                     p:[NewBle sharedManager].activityPeripheral
-                                  data:data];
+    [self sendCommandWithBuilder:^NSData *{ return data; }];
+}
+
+- (void)sendCommandWithBuilder:(NSData *(^)(void))build {
+    V8Command *command = [V8Command new];
+    command.requestId = [NSUUID UUID].UUIDString;
+    command.type = -1;
+    command.build = build;
+    [self enqueue:command];
+}
+
+- (void)commandWriteCompleted:(CBPeripheral *)peripheral error:(NSError *)error {
+    V8Command *command = _activeCommand;
+    if (peripheral != [NewBle sharedManager].activityPeripheral || !command) return;
+    if (error) {
+        [self interruptLink:@"WRITE_FAILED"];
+        return;
+    }
+    command.acknowledged = YES;
+    [self command:command status:@"WRITE_ACKNOWLEDGED"];
+    if (command.type < 0) {
+        _activeCommand = nil;
+        [self flushCommands];
+    } else {
+        [self schedulePageEnd:command];
+    }
+}
+
+- (void)notificationFailed:(CBPeripheral *)peripheral {
+    if (peripheral != [NewBle sharedManager].activityPeripheral) return;
+    [self count:@"droppedPackets" amount:1];
+    [self interruptLink:@"NOTIFICATION_FAILED"];
 }
 
 /** Convert an ISO8601 string (from JS) to NSDate, or nil. */
 - (nullable NSDate *)dateFromISOString:(nullable NSString *)iso {
     if (!iso || [iso isEqual:[NSNull null]]) return nil;
     NSISO8601DateFormatter *fmt = [[NSISO8601DateFormatter alloc] init];
+    if (@available(iOS 11.2, *)) {
+        fmt.formatOptions = NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds;
+        NSDate *date = [fmt dateFromString:iso];
+        if (date) return date;
+    }
+    NSRange fraction = [iso rangeOfString:@"."];
+    if (fraction.location != NSNotFound && [iso hasSuffix:@"Z"]) {
+        iso = [[iso substringToIndex:fraction.location] stringByAppendingString:@"Z"];
+    }
+    fmt.formatOptions = NSISO8601DateFormatWithInternetDateTime;
     return [fmt dateFromString:iso];
 }
 
@@ -239,89 +449,127 @@ RCT_EXPORT_METHOD(getMacAddress) {
     [self sendData:[[BleSDK_V8 sharedManager] GetDeviceMacAddress]];
 }
 
+- (NSData *)historyBytes:(NSInteger)type mode:(int)mode date:(NSDate *)date {
+    BleSDK_V8 *sdk = [BleSDK_V8 sharedManager];
+    switch (type) {
+        case 27: return [sdk GetDetailSleepDataWithMode:mode withStartDate:date];
+        case 81: return [sdk getSleepDetailsAndActivityWithMode:mode withStartDate:date];
+        case 25: return [sdk GetTotalActivityDataWithMode:mode withStartDate:date];
+        case 26: return [sdk GetDetailActivityDataWithMode:mode withStartDate:date];
+        case 28: return [sdk GetContinuousHRDataWithMode:mode withStartDate:date];
+        case 29: return [sdk GetSingleHRDataWithMode:mode withStartDate:date];
+        case 45: return [sdk GetAutomaticSpo2DataWithMode:mode withStartDate:date];
+        case 46: return [sdk GetManualSpo2DataWithMode:mode withStartDate:date];
+        case 48: return [sdk GetTemperatureDataWithMode:mode withStartDate:date];
+        case 41: return [sdk GetHRVDataWithMode:mode withStartDate:date];
+        case 82: return [sdk GetPPIDataWithMode:mode withStartDate:date];
+        case 30: return [sdk GetActivityModeDataWithMode:mode withStartDate:date needMETS:YES];
+        default: return nil;
+    }
+}
+
+- (void)enqueueHistory:(NSInteger)type mode:(int)mode date:(NSString *)iso requestId:(NSString *)requestId {
+    V8Command *command = [V8Command new];
+    command.requestId = requestId ?: [NSUUID UUID].UUIDString;
+    command.type = mode == 0x99 ? -1 : type;
+    __weak typeof(self) weakSelf = self;
+    command.build = ^NSData *{
+        return [weakSelf historyBytes:type mode:mode date:[weakSelf dateFromISOString:iso]];
+    };
+    [self enqueue:command];
+}
+
+RCT_EXPORT_METHOD(requestHistoryPage:(int)type mode:(int)mode date:(NSString *)iso requestId:(NSString *)requestId) {
+    if ((mode != 0 && mode != 2) || !V8HistoryKey(type)) {
+        V8Command *command = [V8Command new];
+        command.type = type;
+        command.requestId = requestId ?: [NSUUID UUID].UUIDString;
+        [self failCommand:command reason:@"INVALID_HISTORY_REQUEST"];
+        return;
+    }
+    [self enqueueHistory:type mode:mode date:iso requestId:requestId];
+}
+
+RCT_EXPORT_METHOD(cancelHistoryRequest:(NSString *)requestId) {
+    if ([_activeCommand.requestId isEqualToString:requestId]) {
+        [self interruptLink:@"CANCELLED"];
+        return;
+    }
+    for (V8Command *command in [_commands copy]) {
+        if (![command.requestId isEqualToString:requestId]) continue;
+        [_commands removeObject:command];
+        [self failCommand:command reason:@"CANCELLED"];
+        break;
+    }
+}
+
+RCT_EXPORT_METHOD(getMonitoringConfigurationNative:(int)type requestId:(NSString *)requestId) {
+    if (type < 1 || type > 4) return;
+    V8Command *command = [V8Command new];
+    command.requestId = requestId;
+    command.type = GetAutomaticMonitoring_V8;
+    command.build = ^NSData *{ return [[BleSDK_V8 sharedManager] GetAutomaticMonitoringWithDataType:type]; };
+    [self enqueue:command];
+}
+
 RCT_EXPORT_METHOD(getSleepHistory:(int)mode startDateISO:(nullable NSString *)iso) {
-    [self sendData:[[BleSDK_V8 sharedManager]
-                    GetDetailSleepDataWithMode:mode
-                    withStartDate:[self dateFromISOString:iso]]];
+    [self enqueueHistory:27 mode:mode date:iso requestId:nil];
 }
 
 RCT_EXPORT_METHOD(getSleepAndActivityHistory:(int)mode startDateISO:(nullable NSString *)iso) {
-    [self sendData:[[BleSDK_V8 sharedManager]
-                    getSleepDetailsAndActivityWithMode:mode
-                    withStartDate:[self dateFromISOString:iso]]];
+    [self enqueueHistory:81 mode:mode date:iso requestId:nil];
 }
 
 RCT_EXPORT_METHOD(getContinuousHRHistory:(int)mode startDateISO:(nullable NSString *)iso) {
-    [self sendData:[[BleSDK_V8 sharedManager]
-                    GetContinuousHRDataWithMode:mode
-                    withStartDate:[self dateFromISOString:iso]]];
+    [self enqueueHistory:28 mode:mode date:iso requestId:nil];
 }
 
 RCT_EXPORT_METHOD(getSingleHRHistory:(int)mode startDateISO:(nullable NSString *)iso) {
-    [self sendData:[[BleSDK_V8 sharedManager]
-                    GetSingleHRDataWithMode:mode
-                    withStartDate:[self dateFromISOString:iso]]];
+    [self enqueueHistory:29 mode:mode date:iso requestId:nil];
 }
 
 RCT_EXPORT_METHOD(getAutomaticSpo2History:(int)mode startDateISO:(nullable NSString *)iso) {
-    [self sendData:[[BleSDK_V8 sharedManager]
-                    GetAutomaticSpo2DataWithMode:mode
-                    withStartDate:[self dateFromISOString:iso]]];
+    [self enqueueHistory:45 mode:mode date:iso requestId:nil];
 }
 
 RCT_EXPORT_METHOD(getManualSpo2History:(int)mode startDateISO:(nullable NSString *)iso) {
-    [self sendData:[[BleSDK_V8 sharedManager]
-                    GetManualSpo2DataWithMode:mode
-                    withStartDate:[self dateFromISOString:iso]]];
+    [self enqueueHistory:46 mode:mode date:iso requestId:nil];
 }
 
 RCT_EXPORT_METHOD(getTemperatureHistory:(int)mode startDateISO:(nullable NSString *)iso) {
-    [self sendData:[[BleSDK_V8 sharedManager]
-                    GetTemperatureDataWithMode:mode
-                    withStartDate:[self dateFromISOString:iso]]];
+    [self enqueueHistory:48 mode:mode date:iso requestId:nil];
 }
 
 RCT_EXPORT_METHOD(getHRVHistory:(int)mode startDateISO:(nullable NSString *)iso) {
-    [self sendData:[[BleSDK_V8 sharedManager]
-                    GetHRVDataWithMode:mode
-                    withStartDate:[self dateFromISOString:iso]]];
+    [self enqueueHistory:41 mode:mode date:iso requestId:nil];
 }
 
 RCT_EXPORT_METHOD(getPPIHistory:(int)mode startDateISO:(nullable NSString *)iso) {
-    [self sendData:[[BleSDK_V8 sharedManager]
-                    GetPPIDataWithMode:mode
-                    withStartDate:[self dateFromISOString:iso]]];
+    [self enqueueHistory:82 mode:mode date:iso requestId:nil];
 }
 
 RCT_EXPORT_METHOD(getTotalActivityData:(int)mode startDateISO:(nullable NSString *)iso) {
-    [self sendData:[[BleSDK_V8 sharedManager]
-                    GetTotalActivityDataWithMode:mode
-                    withStartDate:[self dateFromISOString:iso]]];
+    [self enqueueHistory:25 mode:mode date:iso requestId:nil];
 }
 
 RCT_EXPORT_METHOD(getDetailActivityData:(int)mode startDateISO:(nullable NSString *)iso) {
-    [self sendData:[[BleSDK_V8 sharedManager]
-                    GetDetailActivityDataWithMode:mode
-                    withStartDate:[self dateFromISOString:iso]]];
+    [self enqueueHistory:26 mode:mode date:iso requestId:nil];
 }
 
 RCT_EXPORT_METHOD(getActivityModeHistory:(int)mode startDateISO:(nullable NSString *)iso) {
-    [self sendData:[[BleSDK_V8 sharedManager]
-                    GetActivityModeDataWithMode:mode
-                    withStartDate:[self dateFromISOString:iso]
-                    needMETS:YES]];
+    [self enqueueHistory:30 mode:mode date:iso requestId:nil];
 }
 
 RCT_EXPORT_METHOD(setRealtimeData:(int)dataType) {
-    [self sendData:[[BleSDK_V8 sharedManager] RealTimeDataWithType:dataType]];
+    [self sendCommandWithBuilder:^NSData *{ return [[BleSDK_V8 sharedManager] RealTimeDataWithType:dataType]; }];
 }
 
 RCT_EXPORT_METHOD(ppgControl:(int)ppgMode ppgStatus:(int)ppgStatus) {
-    [self sendData:[[BleSDK_V8 sharedManager] ppgWithMode:ppgMode ppgStatus:ppgStatus]];
+    [self sendCommandWithBuilder:^NSData *{ return [[BleSDK_V8 sharedManager] ppgWithMode:ppgMode ppgStatus:ppgStatus]; }];
 }
 
 RCT_EXPORT_METHOD(clearAllHistoryData) {
-    [self sendData:[[BleSDK_V8 sharedManager] ClearAllHistoryData]];
+    [self sendCommandWithBuilder:^NSData *{ return [[BleSDK_V8 sharedManager] ClearAllHistoryData]; }];
 }
 
 RCT_EXPORT_METHOD(configureServerUpload:(NSDictionary *)config) {
@@ -361,25 +609,28 @@ RCT_EXPORT_METHOD(stopNativeAutoUpload) {
     _autoUploadEnabled = NO;
 }
 
+- (NSDictionary *)uploadConfiguration {
+    return @{
+        @"baseUrl": _uploadBaseUrl ?: @"", @"endpoint": _uploadEndpoint ?: @"",
+        @"authToken": _uploadAuthToken ?: @"", @"deviceId": _uploadDeviceId ?: @"",
+        @"timeoutMs": @(_uploadTimeoutMs), @"retryCount": @(_uploadRetryCount),
+    };
+}
+
 RCT_EXPORT_METHOD(uploadDataNative:(NSDictionary *)blePayload) {
-    if (![blePayload isKindOfClass:[NSDictionary class]]) return;
-    NSDictionary *body = [self buildServerBodyFromBlePayload:blePayload];
-    [self postBody:body endpoint:nil];
+    [self submitUpload:blePayload endpoint:nil configuration:[self uploadConfiguration] bandPacket:YES];
 }
 
 RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary *)data) {
-    if (![endpoint isKindOfClass:[NSString class]] || endpoint.length == 0) return;
+    [self submitUpload:data endpoint:endpoint configuration:[self uploadConfiguration] bandPacket:NO];
+}
 
-    NSMutableDictionary *body = [NSMutableDictionary dictionary];
-    body[@"deviceId"] = _uploadDeviceId ?: @"";
-    body[@"timestamp"] = [self isoTimestampNow];
+RCT_EXPORT_METHOD(uploadDataWithConfig:(NSDictionary *)blePayload config:(NSDictionary *)config) {
+    [self submitUpload:blePayload endpoint:nil configuration:config bandPacket:YES];
+}
 
-    if ([data isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *safeData = [self jsonSafeDictionary:data];
-        [body addEntriesFromDictionary:safeData];
-    }
-
-    [self postBody:body endpoint:[self normalizedEndpoint:endpoint]];
+RCT_EXPORT_METHOD(uploadToEndpointWithConfig:(NSString *)endpoint data:(NSDictionary *)data config:(NSDictionary *)config) {
+    [self submitUpload:data endpoint:endpoint configuration:config bandPacket:NO];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -398,6 +649,7 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
     NSString *uuid = [NewBle sharedManager].activityPeripheral.identifier.UUIDString ?: @"";
     NSString *name = [NewBle sharedManager].activityPeripheral.name ?: @"";
     _activeDeviceUUID = uuid;
+    _commandLinkReady = YES;
     [self sendEventWithName:@"BleConnected"
                        body:@{ @"connected": @YES,
                                 @"uuid":      uuid,
@@ -406,6 +658,9 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
 
 - (void)Disconnect:(NSError *_Nullable)error {
     _activeDeviceUUID = nil;
+    _observedFirmware = nil;
+    _commandLinkReady = NO;
+    [self abortCommands:@"DISCONNECTED"];
     NSMutableDictionary *body = [NSMutableDictionary dictionary];
     body[@"connected"] = @NO;
     if (error) {
@@ -493,6 +748,11 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
  * 4. Emit the transformed payload to JS as a BleData event
  */
 - (void)BleCommunicateWithPeripheral:(CBPeripheral *)peripheral data:(NSData *)data {
+    [self count:@"rawPacketsReceived" amount:1];
+    if (!_commandLinkReady) {
+        [self count:@"droppedPackets" amount:1];
+        return;
+    }
     if (_rawPacketLoggingEnabled && data.length > 0) {
         const unsigned char *bytes = data.bytes;
         NSMutableString *rawHex = [NSMutableString stringWithCapacity:data.length * 2];
@@ -506,9 +766,23 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
             @"rawHex": rawHex,
         }];
     }
-    DeviceData_V8 *deviceData = [[BleSDK_V8 sharedManager] DataParsingWithData:data];
-    if (!deviceData) return;
+    @try {
+        DeviceData_V8 *deviceData = [[BleSDK_V8 sharedManager] DataParsingWithData:data];
+        if (!deviceData) {
+            [self count:@"unparsedPackets" amount:1];
+            [self diagnostic:@"PACKET_WITHOUT_PARSED_DATA"];
+            return;
+        }
+        [self count:@"parsedPackets" amount:1];
+        [self deliverDeviceData:deviceData peripheral:peripheral];
+    } @catch (NSException *exception) {
+        [self count:@"parserErrors" amount:1];
+        [self count:@"droppedPackets" amount:1];
+        [self interruptLink:@"PARSER_FAILURE"];
+    }
+}
 
+- (void)deliverDeviceData:(DeviceData_V8 *)deviceData peripheral:(CBPeripheral *)peripheral {
     NSString *packetTimestamp = [self isoTimestampNow];
     NSString *packetLocalTimestamp = [self localTimestampNow];
     NSNumber *packetTimestampMs = [self epochMillisecondsNow];
@@ -531,6 +805,9 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
 
     // Deep-mutable copy so we can safely replace values
     NSDictionary *dicData = deviceData.dicData;
+    if (deviceData.dataType == GetDeviceVersion_V8) {
+        _observedFirmware = [[self stringOrNil:dicData[@"deviceVersion"] ?: dicData[@"DeviceVersion"]] copy];
+    }
     NSMutableDictionary *mutableDic = dicData
         ? [NSMutableDictionary dictionaryWithDictionary:dicData]
         : [NSMutableDictionary dictionary];
@@ -661,12 +938,42 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
     }
 
     [self annotateHistoryDatesInData:mutableDic collectedAtMs:packetTimestampMs];
+    NSString *key = V8HistoryKey(deviceData.dataType);
+    if (key) {
+        id records = mutableDic[key];
+        BOOL validRecords = [records isKindOfClass:[NSArray class]];
+        if (!validRecords && deviceData.dataType == 30) {
+            records = mutableDic[@"arrayActivityMode"];
+            validRecords = [records isKindOfClass:[NSArray class]];
+        }
+        NSUInteger recordCount = validRecords ? [records count] : 0;
+        [self count:@"recordsExtracted" amount:recordCount];
+        NSString *status = deviceData.dataEnd ? @"COMPLETED" : @"MORE_DATA";
+        V8Command *command = _activeCommand;
+        if (command && command.type == deviceData.dataType) {
+            command.records += recordCount;
+            if (deviceData.dataEnd && validRecords && command.records == 0) status = @"EMPTY";
+            command.historyStatus = status;
+            command.responseGeneration++;
+            payload[@"requestId"] = command.requestId;
+            [self command:command status:@"RESPONSE_RECEIVED"];
+            [self schedulePageEnd:command];
+        }
+        payload[@"historyStatus"] = status;
+    }
+    if (deviceData.dataType == GetAutomaticMonitoring_V8 && _activeCommand.type == deviceData.dataType) {
+        V8Command *command = _activeCommand;
+        command.historyStatus = @"COMPLETED";
+        command.responseGeneration++;
+        payload[@"requestId"] = command.requestId;
+        [self command:command status:@"RESPONSE_RECEIVED"];
+        [self schedulePageEnd:command];
+    }
     payload[@"data"] = mutableDic;
     [self sendEventWithName:@"BleData" body:payload];
 
     if (_autoUploadEnabled) {
-        NSDictionary *body = [self buildServerBodyFromBlePayload:payload];
-        [self postBody:body endpoint:nil];
+        [self submitUpload:payload endpoint:nil configuration:[self uploadConfiguration] bandPacket:YES];
     }
 }
 
@@ -992,15 +1299,7 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
     return [trimmed hasPrefix:@"/"] ? trimmed : [@"/" stringByAppendingString:trimmed];
 }
 
-- (NSString *)resolvedURLStringWithEndpoint:(nullable NSString *)overrideEndpoint {
-    NSString *baseUrl = _uploadBaseUrl.length > 0 ? _uploadBaseUrl : kDefaultUploadBaseUrl;
-    NSString *endpoint = overrideEndpoint.length > 0
-        ? overrideEndpoint
-        : (_uploadEndpoint.length > 0 ? _uploadEndpoint : kDefaultUploadEndpoint);
-    return [NSString stringWithFormat:@"%@%@", [self normalizedBaseURL:baseUrl], [self normalizedEndpoint:endpoint]];
-}
-
-- (NSDictionary *)buildServerBodyFromBlePayload:(NSDictionary *)blePayload {
+- (NSDictionary *)buildServerBodyFromBlePayload:(NSDictionary *)blePayload deviceId:(NSString *)deviceId {
     NSNumber *dataType = [blePayload[@"dataType"] isKindOfClass:[NSNumber class]]
         ? blePayload[@"dataType"]
         : @(-1);
@@ -1034,7 +1333,7 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
 
     return @{
         @"schemaVersion": @"2.0-native",
-        @"deviceId": _uploadDeviceId ?: @"",
+        @"deviceId": deviceId ?: @"",
         @"bleDeviceUuid": [self stringOrNil:blePayload[@"uuid"]] ?: @"",
         @"macAddress": [self stringOrNil:blePayload[@"macAddress"]] ?: @"",
         @"timestamp": packetTimestamp,
@@ -1419,130 +1718,141 @@ RCT_EXPORT_METHOD(uploadToEndpointNative:(NSString *)endpoint data:(NSDictionary
     });
 }
 
-- (void)postBody:(NSDictionary *)body endpoint:(nullable NSString *)overrideEndpoint {
-    NSString *urlString = [self resolvedURLStringWithEndpoint:overrideEndpoint];
-    NSURL *url = [NSURL URLWithString:urlString];
-    if (!url) return;
-
-    NSInteger totalRetries = MAX(0, _uploadRetryCount);
-    [self postURL:url
-             body:[self jsonSafeDictionary:body ?: @{}]
-      totalRetries:totalRetries
-       retriesLeft:totalRetries];
+- (NSDictionary *)uploadCorrelation:(NSDictionary *)data {
+    NSMutableDictionary *ids = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"clientUploadId", @"clientAttemptId", @"clientSyncId"]) {
+        id value = data[key];
+        if ([value isKindOfClass:[NSString class]] || [value isKindOfClass:[NSNumber class]]) ids[key] = value;
+    }
+    return ids;
 }
 
-- (void)postURL:(NSURL *)url
-           body:(NSDictionary *)body
-    totalRetries:(NSInteger)totalRetries
-     retriesLeft:(NSInteger)retriesLeft {
+- (void)rejectUpload:(NSDictionary *)ids reason:(NSString *)reason {
+    NSMutableDictionary *event = [ids mutableCopy];
+    [event addEntriesFromDictionary:@{@"stage": @"error", @"attempt": @0, @"retriesLeft": @0, @"message": reason}];
+    [self sendUploadStatusEvent:event];
+}
 
-    NSInteger attempt = MAX(1, totalRetries - retriesLeft + 1);
-
-    NSMutableDictionary *headers = [@{ @"Content-Type": @"application/json" } mutableCopy];
-    if (_uploadAuthToken.length > 0) {
-        headers[@"Authorization"] = _uploadAuthToken;
+- (void)submitUpload:(NSDictionary *)input endpoint:(NSString *)overrideEndpoint
+       configuration:(NSDictionary *)configuration bandPacket:(BOOL)bandPacket {
+    NSDictionary *data = [input isKindOfClass:[NSDictionary class]] ? input : @{};
+    NSDictionary *ids = [self uploadCorrelation:data];
+    if (_pendingUploads >= 1024) {
+        [self rejectUpload:ids reason:@"Native upload queue is full"];
+        return;
     }
-
-    [self sendUploadStatusEvent:@{
-        @"stage": @"request",
-        @"attempt": @(attempt),
-        @"retriesLeft": @(retriesLeft),
-        @"url": url.absoluteString ?: @"",
-        @"request": @{ @"method": @"POST", @"headers": headers, @"body": body },
-    }];
-
-    NSError *jsonError = nil;
-    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:body options:0 error:&jsonError];
-    if (!jsonData) {
-        [self sendUploadStatusEvent:@{
-            @"stage": @"error",
-            @"attempt": @(attempt),
-            @"retriesLeft": @(retriesLeft),
-            @"url": url.absoluteString ?: @"",
-            @"message": jsonError.localizedDescription ?: @"Failed to serialize upload body",
-            @"request": @{ @"method": @"POST", @"headers": headers, @"body": body },
-            @"response": [NSNull null],
-        }];
+    NSString *baseUrl = [self stringOrNil:configuration[@"baseUrl"]];
+    NSString *endpoint = bandPacket ? [self stringOrNil:configuration[@"endpoint"]] : overrideEndpoint;
+    NSString *deviceId = [self stringOrNil:configuration[@"deviceId"]] ?: @"";
+    NSString *token = [self stringOrNil:configuration[@"authToken"]] ?: @"";
+    if (bandPacket && endpoint.length == 0) endpoint = kDefaultUploadEndpoint;
+    NSURL *url = baseUrl.length && endpoint.length ? [NSURL URLWithString:[NSString stringWithFormat:@"%@%@",
+        [self normalizedBaseURL:baseUrl], [self normalizedEndpoint:endpoint]]] : nil;
+    if (!url.host.length || ![@[@"http", @"https"] containsObject:url.scheme.lowercaseString]) {
+        [self rejectUpload:ids reason:@"Invalid upload URL"];
+        return;
+    }
+    double timeout = [[self numberOrNil:configuration[@"timeoutMs"]] doubleValue];
+    timeout = timeout > 0 ? MAX(1.0, MIN(120.0, timeout / 1000.0)) : 30.0;
+    NSInteger retries = MAX(0, MIN(3, [[self numberOrNil:configuration[@"retryCount"]] integerValue]));
+    NSDictionary *body;
+    NSData *json;
+    @try {
+        if (bandPacket) {
+            body = [self buildServerBodyFromBlePayload:data deviceId:deviceId];
+        } else {
+            NSMutableDictionary *custom = [@{@"deviceId": deviceId, @"timestamp": [self isoTimestampNow]} mutableCopy];
+            [custom addEntriesFromDictionary:[self jsonSafeDictionary:data]];
+            body = custom;
+        }
+        json = [NSJSONSerialization dataWithJSONObject:body options:0 error:NULL];
+    } @catch (NSException *exception) {
+        json = nil;
+    }
+    if (!json) {
+        [self rejectUpload:ids reason:@"Unable to serialize upload body"];
         return;
     }
 
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     request.HTTPMethod = @"POST";
-    request.timeoutInterval = MAX(1.0, _uploadTimeoutMs / 1000.0);
-    request.HTTPBody = jsonData;
-    [headers enumerateKeysAndObjectsUsingBlock:^(NSString *key, NSString *value, BOOL *stop) {
-        [request setValue:value forHTTPHeaderField:key];
-    }];
-
-    NSURLSessionConfiguration *config = [NSURLSessionConfiguration defaultSessionConfiguration];
-    config.timeoutIntervalForRequest = request.timeoutInterval;
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
-
+    request.timeoutInterval = timeout;
+    request.HTTPBody = json;
+    [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    if (token.length) [request setValue:token forHTTPHeaderField:@"Authorization"];
+    _pendingUploads++;
+    NSURLRequest *snapshot = [request copy];
     __weak typeof(self) weakSelf = self;
-    NSURLSessionDataTask *task = [session dataTaskWithRequest:request
-                                            completionHandler:^(NSData * _Nullable data,
-                                                                NSURLResponse * _Nullable response,
-                                                                NSError * _Nullable error) {
-        __strong typeof(self) strongSelf = weakSelf;
-        if (!strongSelf) return;
+    [_uploadJobs addObject:[^{
+        [weakSelf attemptUpload:snapshot body:body ids:ids attempt:1 retriesLeft:retries];
+    } copy]];
+    [self flushUploads];
+}
 
-        NSHTTPURLResponse *httpResponse = [response isKindOfClass:[NSHTTPURLResponse class]]
-            ? (NSHTTPURLResponse *)response
-            : nil;
+- (void)flushUploads {
+    while (_activeUploads < 4 && _uploadJobs.count > 0) {
+        dispatch_block_t job = _uploadJobs.firstObject;
+        [_uploadJobs removeObjectAtIndex:0];
+        _activeUploads++;
+        job();
+    }
+}
 
-        NSInteger statusCode = httpResponse.statusCode;
-        BOOL ok = (statusCode >= 200 && statusCode < 300) && (error == nil);
-
-        id responseBody = [strongSelf parsedResponseBodyFromData:data response:httpResponse];
-        NSDictionary *responseMeta = httpResponse
-            ? @{ @"ok": @(ok),
-                 @"status": @(statusCode),
-                 @"statusText": [NSHTTPURLResponse localizedStringForStatusCode:statusCode] ?: @"",
-                 @"headers": [strongSelf jsonSafeObject:httpResponse.allHeaderFields ?: @{}],
-                 @"body": responseBody ?: [NSNull null] }
-            : (NSDictionary *)[NSNull null];
-
-        if (ok) {
-            [strongSelf sendUploadStatusEvent:@{
-                @"stage": @"success",
-                @"attempt": @(attempt),
-                @"retriesLeft": @(retriesLeft),
-                @"url": url.absoluteString ?: @"",
-                @"request": @{ @"method": @"POST", @"headers": headers, @"body": body },
-                @"response": responseMeta,
-            }];
-            [session finishTasksAndInvalidate];
-            return;
-        }
-
-        if (retriesLeft > 0) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                           dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                [strongSelf postURL:url body:body totalRetries:totalRetries retriesLeft:retriesLeft - 1];
-            });
-            [session finishTasksAndInvalidate];
-            return;
-        }
-
-        NSString *message = error.localizedDescription;
-        if (message.length == 0) {
-            message = [NSString stringWithFormat:@"Server responded %ld", (long)statusCode];
-        }
-
-        [strongSelf sendUploadStatusEvent:@{
-            @"stage": @"error",
-            @"attempt": @(attempt),
-            @"retriesLeft": @(retriesLeft),
-            @"url": url.absoluteString ?: @"",
-            @"message": message,
-            @"request": @{ @"method": @"POST", @"headers": headers, @"body": body },
-            @"response": responseMeta ?: [NSNull null],
-        }];
-
-        [session finishTasksAndInvalidate];
+- (void)attemptUpload:(NSURLRequest *)request body:(NSDictionary *)body ids:(NSDictionary *)ids
+               attempt:(NSInteger)attempt retriesLeft:(NSInteger)retriesLeft {
+    NSMutableDictionary *metadata = [ids mutableCopy];
+    [metadata addEntriesFromDictionary:@{
+        @"attempt": @(attempt), @"retriesLeft": @(retriesLeft),
+        @"url": request.URL.absoluteString ?: @"",
+        @"request": @{@"method": @"POST", @"headers": @{@"Content-Type": @"application/json"}, @"body": body}
     }];
+    metadata[@"stage"] = @"request";
+    [self sendUploadStatusEvent:[metadata copy]];
 
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.timeoutIntervalForRequest = request.timeoutInterval;
+    config.timeoutIntervalForResource = request.timeoutInterval;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:nil];
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        [session finishTasksAndInvalidate];
+        NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (id)response : nil;
+        NSInteger status = http.statusCode;
+        BOOL ok = status >= 200 && status < 300 && !error;
+        BOOL retryable = status == 408 || status == 429 || (status >= 500 && status <= 599) || (!http && error);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (retryable && retriesLeft > 0) {
+                int64_t backoff = (500 * NSEC_PER_MSEC) << (attempt - 1);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, backoff), dispatch_get_main_queue(), ^{
+                    [self attemptUpload:request body:body ids:ids attempt:attempt + 1 retriesLeft:retriesLeft - 1];
+                });
+                return;
+            }
+            self->_pendingUploads--;
+            self->_activeUploads--;
+            metadata[@"stage"] = ok ? @"success" : @"error";
+            if (ok) metadata[@"deliveryStatus"] = @"HTTP_ACCEPTED";
+            metadata[@"response"] = http ? @{
+                @"ok": @(ok), @"status": @(status),
+                @"statusText": [NSHTTPURLResponse localizedStringForStatusCode:status],
+                @"headers": [self jsonSafeObject:http.allHeaderFields ?: @{}],
+                @"body": [self parsedResponseBodyFromData:data response:http] ?: [NSNull null],
+            } : (id)[NSNull null];
+            if (!ok) {
+                metadata[@"retriesLeft"] = @0;
+                metadata[@"message"] = status ? [NSString stringWithFormat:@"Server responded %ld", (long)status]
+                                               : @"Upload transport failed";
+            }
+            [self sendUploadStatusEvent:metadata];
+            [self flushUploads];
+        });
+    }];
     [task resume];
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+             completionHandler:(void (^)(NSURLRequest *))completionHandler {
+    completionHandler(nil);
 }
 
 @end
