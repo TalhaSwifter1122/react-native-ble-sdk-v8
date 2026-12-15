@@ -45,6 +45,13 @@ static NSString *_pendingConnectUUID = nil;
 @property(nonatomic, copy) NSData *(^build)(void);
 @property(nonatomic) NSInteger type;
 @property(nonatomic) NSUInteger records;
+@property(nonatomic) NSUInteger packets;
+@property(nonatomic) BOOL history;
+@property(nonatomic) int mode;
+@property(nonatomic) uint8_t opcode;
+@property(nonatomic) NSTimeInterval timeoutMs;
+@property(nonatomic, copy) NSString *sessionId;
+@property(nonatomic) BOOL managedUpload;
 @property(nonatomic) NSUInteger responseGeneration;
 @property(nonatomic) BOOL acknowledged;
 @property(nonatomic, copy) NSString *historyStatus;
@@ -68,6 +75,29 @@ static NSString *V8HistoryKey(NSInteger type) {
         case 81: return @"arrayDetailSleepAndActivityData";
         case 82: return @"arrayPPIData";
         default: return nil;
+    }
+}
+
+// The bundled V8 parser sets dataEnd on non-aligned lengths, even when
+// there is no terminal marker. Validate the opcode/FF trailer independently.
+static BOOL V8HistoryTerminalFrame(NSInteger type, NSData *frame, NSUInteger records) {
+    if (frame.length < 2) return NO;
+    const uint8_t *bytes = frame.bytes;
+    NSUInteger length = frame.length - 2;
+    if (bytes[length] != bytes[0] || bytes[length + 1] != 0xff) return NO;
+    if (records == 0) return length == 0;
+    switch (type) {
+        case 25: return length == 27 * records;
+        case 26: return length == 25 * records;
+        case 27: return length == 34 * records || length == 130 * records;
+        case 81: return length == 130 * records;
+        case 28: return length == 24 * records;
+        case 29: case 45: case 46: return length == 10 * records;
+        case 30: return length == 25 * records || length == 26 * records;
+        case 41: return length == 15 * records;
+        case 48: return length == 11 * records;
+        case 82: return length == 123 * records;
+        default: return NO;
     }
 }
 
@@ -102,6 +132,11 @@ static NSString *V8HistoryKey(NSInteger type) {
     NSMutableArray<dispatch_block_t> *_uploadJobs;
     NSMutableArray<V8Command *> *_commands;
     V8Command *_activeCommand;
+    NSString *_historySessionId;
+    NSInteger _historySessionType;
+    uint8_t _historySessionOpcode;
+    BOOL _continuationReady;
+    BOOL _historyCursorOpen;
     NSMutableDictionary<NSString *, NSNumber *> *_diagnostics;
     BOOL _commandLinkReady;
     NSString *_observedFirmware;
@@ -289,7 +324,9 @@ RCT_EXPORT_METHOD(resetSyncDiagnostics) {
     [self count:@"historyTerminalEvents" amount:1];
     [self sendEventWithName:@"BleHistoryStatus" body:@{
         @"requestId": command.requestId, @"dataType": @(command.type), @"status": status,
-        @"reason": reason ?: (id)[NSNull null], @"records": @(command.records)
+        @"reason": reason ?: (id)[NSNull null], @"records": @(command.records),
+        @"packets": @(command.packets), @"uuid": _activeDeviceUUID ?: @"",
+        @"sessionId": command.sessionId ?: (id)[NSNull null]
     }];
 }
 
@@ -301,6 +338,9 @@ RCT_EXPORT_METHOD(resetSyncDiagnostics) {
 - (void)abortCommands:(NSString *)reason {
     if (_activeCommand) [self failCommand:_activeCommand reason:reason];
     _activeCommand = nil;
+    _historySessionId = nil;
+    _continuationReady = NO;
+    _historyCursorOpen = NO;
     for (V8Command *command in _commands) [self failCommand:command reason:reason];
     [_commands removeAllObjects];
 }
@@ -315,12 +355,16 @@ RCT_EXPORT_METHOD(resetSyncDiagnostics) {
 - (void)finishPage:(V8Command *)command {
     if (command != _activeCommand || !command.acknowledged || !command.historyStatus) return;
     _activeCommand = nil;
+    if (command.sessionId) {
+        _continuationReady = [command.historyStatus isEqualToString:@"MORE_DATA"];
+        _historyCursorOpen = _continuationReady;
+    }
     [self history:command status:command.historyStatus reason:nil];
     [self flushCommands];
 }
 
 - (void)schedulePageEnd:(V8Command *)command {
-    if (!command.acknowledged || !command.historyStatus) return;
+    if (!command.acknowledged || !command.historyStatus || [command.historyStatus isEqualToString:@"UNKNOWN"]) return;
     NSUInteger generation = command.responseGeneration;
     int64_t delay = [command.historyStatus isEqualToString:@"MORE_DATA"] ? 750 * NSEC_PER_MSEC : 0;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
@@ -341,6 +385,15 @@ RCT_EXPORT_METHOD(resetSyncDiagnostics) {
         [self interruptLink:@"COMMAND_BUILD_FAILED"];
         return;
     }
+    if (bytes.length == 0) {
+        [self interruptLink:@"COMMAND_UNAVAILABLE"];
+        return;
+    }
+    command.opcode = ((const uint8_t *)bytes.bytes)[0];
+    if (command.sessionId) {
+        _historySessionOpcode = command.opcode;
+        _historyCursorOpen = YES;
+    }
     if (![transport writeValue:kServiceUUID characteristicUUID:kSendCharUUID p:transport.activityPeripheral data:bytes]) {
         [self interruptLink:@"WRITE_SUBMISSION_FAILED"];
         return;
@@ -352,7 +405,7 @@ RCT_EXPORT_METHOD(resetSyncDiagnostics) {
         [self interruptLink:@"WRITE_TIMEOUT"];
     });
     if (command.type >= 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((command.timeoutMs ?: 15000) * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             if (self->_activeCommand != command) return;
             [self count:@"timeouts" amount:1];
             [self interruptLink:@"HISTORY_TIMEOUT"];
@@ -365,6 +418,11 @@ RCT_EXPORT_METHOD(resetSyncDiagnostics) {
         [self failCommand:command reason:_commandLinkReady ? @"COMMAND_QUEUE_FULL" : @"DISCONNECTED"];
         return;
     }
+    if (command.history && ![self reserveHistory:command]) {
+        [self failCommand:command reason:@"HISTORY_CURSOR_BUSY"];
+        return;
+    }
+    if (command.sessionId) _continuationReady = NO;
     [_commands addObject:command];
     [self command:command status:@"QUEUED"];
     [self flushCommands];
@@ -468,15 +526,61 @@ RCT_EXPORT_METHOD(getMacAddress) {
     }
 }
 
-- (void)enqueueHistory:(NSInteger)type mode:(int)mode date:(NSString *)iso requestId:(NSString *)requestId {
+- (BOOL)reserveHistory:(V8Command *)command {
+    if (!command.sessionId) return _historySessionId == nil;
+    if (command.mode == 2) {
+        return [_historySessionId isEqualToString:command.sessionId] &&
+            _historySessionType == command.type && _continuationReady;
+    }
+    if (_historySessionId || _activeCommand.history) return NO;
+    for (V8Command *queued in _commands) if (queued.history) return NO;
+    _historySessionId = [command.sessionId copy];
+    _historySessionType = command.type;
+    return YES;
+}
+
+- (void)enqueueHistory:(NSInteger)type mode:(int)mode date:(NSString *)iso requestId:(NSString *)requestId
+             sessionId:(NSString *)sessionId timeoutMs:(double)timeoutMs managedUpload:(BOOL)managedUpload {
     V8Command *command = [V8Command new];
     command.requestId = requestId ?: [NSUUID UUID].UUIDString;
     command.type = mode == 0x99 ? -1 : type;
+    command.history = YES;
+    command.mode = mode;
+    command.sessionId = sessionId;
+    command.timeoutMs = MAX(1, MIN(120000, timeoutMs));
+    command.managedUpload = managedUpload;
     __weak typeof(self) weakSelf = self;
     command.build = ^NSData *{
         return [weakSelf historyBytes:type mode:mode date:[weakSelf dateFromISOString:iso]];
     };
     [self enqueue:command];
+}
+
+- (void)enqueueHistory:(NSInteger)type mode:(int)mode date:(NSString *)iso requestId:(NSString *)requestId {
+    [self enqueueHistory:type mode:mode date:iso requestId:requestId sessionId:nil timeoutMs:15000 managedUpload:NO];
+}
+
+RCT_EXPORT_METHOD(requestManagedHistoryPage:(int)type mode:(int)mode date:(NSString *)iso
+                  requestId:(NSString *)requestId sessionId:(NSString *)sessionId
+                  timeoutMs:(double)timeoutMs managedUpload:(BOOL)managedUpload) {
+    if ((mode != 0 && mode != 2) || !V8HistoryKey(type) || !sessionId.length || !requestId.length) {
+        V8Command *command = [V8Command new];
+        command.type = type;
+        command.requestId = requestId ?: [NSUUID UUID].UUIDString;
+        [self failCommand:command reason:@"INVALID_HISTORY_REQUEST"];
+        return;
+    }
+    [self enqueueHistory:type mode:mode date:iso requestId:requestId sessionId:sessionId
+               timeoutMs:timeoutMs managedUpload:managedUpload];
+}
+
+RCT_EXPORT_METHOD(releaseHistorySession:(NSString *)sessionId) {
+    if (![_historySessionId isEqualToString:sessionId]) return;
+    if (_historyCursorOpen || [_activeCommand.sessionId isEqualToString:sessionId]) {
+        [self interruptLink:@"INCOMPLETE_HISTORY_RELEASED"];
+    } else {
+        _historySessionId = nil;
+    }
 }
 
 RCT_EXPORT_METHOD(requestHistoryPage:(int)type mode:(int)mode date:(NSString *)iso requestId:(NSString *)requestId) {
@@ -569,7 +673,12 @@ RCT_EXPORT_METHOD(ppgControl:(int)ppgMode ppgStatus:(int)ppgStatus) {
 }
 
 RCT_EXPORT_METHOD(clearAllHistoryData) {
-    [self sendCommandWithBuilder:^NSData *{ return [[BleSDK_V8 sharedManager] ClearAllHistoryData]; }];
+    V8Command *command = [V8Command new];
+    command.requestId = [NSUUID UUID].UUIDString;
+    command.type = -1;
+    command.history = YES;
+    command.build = ^NSData *{ return [[BleSDK_V8 sharedManager] ClearAllHistoryData]; };
+    [self enqueue:command];
 }
 
 RCT_EXPORT_METHOD(configureServerUpload:(NSDictionary *)config) {
@@ -749,7 +858,7 @@ RCT_EXPORT_METHOD(uploadToEndpointWithConfig:(NSString *)endpoint data:(NSDictio
  */
 - (void)BleCommunicateWithPeripheral:(CBPeripheral *)peripheral data:(NSData *)data {
     [self count:@"rawPacketsReceived" amount:1];
-    if (!_commandLinkReady) {
+    if (!_commandLinkReady || peripheral != [NewBle sharedManager].activityPeripheral || data.length == 0) {
         [self count:@"droppedPackets" amount:1];
         return;
     }
@@ -766,6 +875,10 @@ RCT_EXPORT_METHOD(uploadToEndpointWithConfig:(NSString *)endpoint data:(NSDictio
             @"rawHex": rawHex,
         }];
     }
+    if (_historyCursorOpen && !_activeCommand.history && ((const uint8_t *)data.bytes)[0] == _historySessionOpcode) {
+        [self interruptLink:@"LATE_HISTORY_PACKET"];
+        return;
+    }
     @try {
         DeviceData_V8 *deviceData = [[BleSDK_V8 sharedManager] DataParsingWithData:data];
         if (!deviceData) {
@@ -774,7 +887,7 @@ RCT_EXPORT_METHOD(uploadToEndpointWithConfig:(NSString *)endpoint data:(NSDictio
             return;
         }
         [self count:@"parsedPackets" amount:1];
-        [self deliverDeviceData:deviceData peripheral:peripheral];
+        [self deliverDeviceData:deviceData peripheral:peripheral frame:data];
     } @catch (NSException *exception) {
         [self count:@"parserErrors" amount:1];
         [self count:@"droppedPackets" amount:1];
@@ -782,7 +895,7 @@ RCT_EXPORT_METHOD(uploadToEndpointWithConfig:(NSString *)endpoint data:(NSDictio
     }
 }
 
-- (void)deliverDeviceData:(DeviceData_V8 *)deviceData peripheral:(CBPeripheral *)peripheral {
+- (void)deliverDeviceData:(DeviceData_V8 *)deviceData peripheral:(CBPeripheral *)peripheral frame:(NSData *)frame {
     NSString *packetTimestamp = [self isoTimestampNow];
     NSString *packetLocalTimestamp = [self localTimestampNow];
     NSNumber *packetTimestampMs = [self epochMillisecondsNow];
@@ -811,6 +924,20 @@ RCT_EXPORT_METHOD(uploadToEndpointWithConfig:(NSString *)endpoint data:(NSDictio
     NSMutableDictionary *mutableDic = dicData
         ? [NSMutableDictionary dictionaryWithDictionary:dicData]
         : [NSMutableDictionary dictionary];
+    if (deviceData.dataType == 41 && !mutableDic[@"arrayHRVData"] && mutableDic[@"arrayHrvData"]) {
+        mutableDic[@"arrayHRVData"] = mutableDic[@"arrayHrvData"];
+    }
+    if (deviceData.dataType == 48 && !mutableDic[@"arrayTemperatureData"]) {
+        id temperature = mutableDic[@"arrayAxillaryTemperatureData"] ?: mutableDic[@"arrayemperatureData"];
+        if (temperature) mutableDic[@"arrayTemperatureData"] = temperature;
+    }
+    if (deviceData.dataType == 82 && [mutableDic[@"dicPPIData"] isKindOfClass:[NSDictionary class]]
+        && !mutableDic[@"arrayPPIData"]) {
+        mutableDic[@"arrayPPIData"] = @[mutableDic[@"dicPPIData"]];
+    }
+    if (deviceData.dataType == 30 && !mutableDic[@"arrayActivityModeData"] && mutableDic[@"arrayActivityMode"]) {
+        mutableDic[@"arrayActivityModeData"] = mutableDic[@"arrayActivityMode"];
+    }
     mutableDic[@"packetTimestamp"] = packetTimestamp;
     mutableDic[@"receivedAt"] = packetTimestamp;
     mutableDic[@"timestampMs"] = packetTimestampMs;
@@ -939,23 +1066,48 @@ RCT_EXPORT_METHOD(uploadToEndpointWithConfig:(NSString *)endpoint data:(NSDictio
 
     [self annotateHistoryDatesInData:mutableDic collectedAtMs:packetTimestampMs];
     NSString *key = V8HistoryKey(deviceData.dataType);
+    BOOL autoUpload = _autoUploadEnabled;
     if (key) {
         id records = mutableDic[key];
         BOOL validRecords = [records isKindOfClass:[NSArray class]];
-        if (!validRecords && deviceData.dataType == 30) {
-            records = mutableDic[@"arrayActivityMode"];
-            validRecords = [records isKindOfClass:[NSArray class]];
+        if (validRecords) {
+            for (id record in records) if (![record isKindOfClass:[NSDictionary class]]) validRecords = NO;
         }
         NSUInteger recordCount = validRecords ? [records count] : 0;
         [self count:@"recordsExtracted" amount:recordCount];
-        NSString *status = deviceData.dataEnd ? @"COMPLETED" : @"MORE_DATA";
         V8Command *command = _activeCommand;
-        if (command && command.type == deviceData.dataType) {
+        const uint8_t *bytes = frame.bytes;
+        BOOL acceptedEnd = deviceData.dataEnd && (!records || validRecords) &&
+            V8HistoryTerminalFrame(deviceData.dataType, frame, recordCount);
+        NSString *status = @"UNKNOWN";
+        payload[@"vendorDataEnd"] = @(deviceData.dataEnd);
+        payload[@"dataEnd"] = @(acceptedEnd);
+        if (acceptedEnd) {
+            status = recordCount == 0 ? @"EMPTY" : @"COMPLETED";
+            if (!records) mutableDic[key] = @[];
+        } else if (!deviceData.dataEnd && recordCount > 0) {
+            status = @"MORE_DATA";
+        } else {
+            autoUpload = NO;
+            payload[@"historyRejectionReason"] = deviceData.dataEnd ? @"INVALID_TERMINAL_FRAME" : @"INVALID_HISTORY_RECORDS";
+        }
+        if (command && command.type == deviceData.dataType && bytes[0] == command.opcode) {
             command.records += recordCount;
-            if (deviceData.dataEnd && validRecords && command.records == 0) status = @"EMPTY";
-            command.historyStatus = status;
+            command.packets++;
+            if ([status isEqualToString:@"EMPTY"] && command.records > 0) status = @"COMPLETED";
+            if (![command.historyStatus isEqualToString:@"COMPLETED"] && ![command.historyStatus isEqualToString:@"EMPTY"]) {
+                command.historyStatus = status;
+            }
             command.responseGeneration++;
             payload[@"requestId"] = command.requestId;
+            if (command.managedUpload) {
+                autoUpload = NO;
+                payload[@"historyUploadOwner"] = @"SDK";
+            } else if (autoUpload) {
+                payload[@"historyUploadOwner"] = @"NATIVE";
+                payload[@"clientUploadId"] = [NSString stringWithFormat:@"%@:%lu", command.requestId,
+                    (unsigned long)command.packets];
+            }
             [self command:command status:@"RESPONSE_RECEIVED"];
             [self schedulePageEnd:command];
         }
@@ -972,7 +1124,7 @@ RCT_EXPORT_METHOD(uploadToEndpointWithConfig:(NSString *)endpoint data:(NSDictio
     payload[@"data"] = mutableDic;
     [self sendEventWithName:@"BleData" body:payload];
 
-    if (_autoUploadEnabled) {
+    if (autoUpload) {
         [self submitUpload:payload endpoint:nil configuration:[self uploadConfiguration] bandPacket:YES];
     }
 }

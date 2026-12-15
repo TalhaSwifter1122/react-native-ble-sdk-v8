@@ -2,6 +2,7 @@ package com.reactnativeblesdkv8;
 
 import com.jstyle.blesdkv8.callback.DataListener2301;
 import com.jstyle.blesdkv8.Util.BleSDK;
+import com.jstyle.blesdkv8.other.ResolveUtil;
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
 import okhttp3.Response;
@@ -27,9 +28,11 @@ public final class AndroidReliabilityTest {
     public static void main(String[] args) throws Exception {
         packetAdmissionAndVendorFailure();
         historyFlagsAndNormalization();
+        vendorTerminalFrames();
+        historyPageAcknowledgement();
         uploadRetriesAndSnapshots();
         uploadOverflowAndSerialization();
-        System.out.println("4 Android host regression groups passed");
+        System.out.println("6 Android host regression groups passed");
     }
 
     private static void packetAdmissionAndVendorFailure() {
@@ -91,6 +94,100 @@ public final class AndroidReliabilityTest {
         } finally {
             TimeZone.setDefault(previous);
         }
+    }
+
+    private static List<Map<String, Object>> parseHistory(byte[] frame) {
+        List<Map<String, Object>> output = new ArrayList<>();
+        BleSDK.DataParsingWithData(frame, new DataListener2301() {
+            @Override public void dataCallback(Map<String, Object> raw) {
+                output.add(normalizeHistory(raw, frame));
+            }
+            @Override public void dataCallback(byte[] bytes) {}
+        });
+        return output;
+    }
+
+    private static Map<String, Object> normalizeHistory(Map<String, Object> raw, byte[] frame) {
+        int type = Integer.parseInt((String) raw.get("dataType"));
+        long instant = System.currentTimeMillis();
+        ZoneId zone = ZoneId.systemDefault();
+        Map<String, Object> normalized = BandPacket.normalize(raw, type, type, "fixture", "band", null,
+                instant, Map.of(), zone);
+        BandPacket.validateHistoryFrame(normalized, type, frame, instant, zone);
+        return normalized;
+    }
+
+    private static void vendorTerminalFrames() {
+        int[] opcodes = {0x51, 0x52, 0x53, 0x54, 0x55, 0x5c, 0x66, 0x62};
+        int[] widths = {27, 25, 130, 24, 10, 25, 10, 11};
+        for (int index = 0; index < opcodes.length; index++) {
+            byte opcode = (byte) opcodes[index];
+            Map<String, Object> empty = parseHistory(new byte[]{opcode, (byte) 0xff}).get(0);
+            check(Boolean.TRUE.equals(empty.get("dataEnd")), "valid standalone terminal opcode " + opcode);
+            check(Boolean.TRUE.equals(empty.get("vendorDataEnd")), "original completion is observable");
+            Map<String, Object> invalid = parseHistory(new byte[]{opcode, 0}).get(0);
+            check(Boolean.TRUE.equals(invalid.get("vendorDataEnd")), "vendor reports short malformed frame as terminal");
+            check(Boolean.FALSE.equals(invalid.get("dataEnd")), "invalid short frame is incomplete");
+
+            byte[] frame = new byte[widths[index] + 2];
+            frame[0] = opcode;
+            frame[frame.length - 2] = opcode;
+            frame[frame.length - 1] = (byte) 0xff;
+            Map<String, Object> terminal = parseHistory(frame).get(0);
+            check(Boolean.TRUE.equals(terminal.get("dataEnd")), "valid terminal with records for opcode " + opcode);
+            frame[frame.length - 2] = 0;
+            Map<String, Object> malformed = parseHistory(frame).get(0);
+            check(Boolean.FALSE.equals(malformed.get("dataEnd")), "misaligned terminal is incomplete");
+        }
+        byte[] hrv = new byte[]{0x56, (byte) 0xff};
+        check(Boolean.TRUE.equals(normalizeHistory(ResolveUtil.getHrvTestData(hrv), hrv).get("dataEnd")),
+                "valid standalone HRV terminal");
+        byte[] combined = new byte[]{0x6b, (byte) 0xff};
+        check(Boolean.TRUE.equals(normalizeHistory(ResolveUtil.getObtainDetailedSleepData(combined), combined).get("dataEnd")),
+                "valid standalone sleep and activity terminal");
+        byte[] ppi = new byte[]{0x63, (byte) 0xff};
+        Map<String, Object> ppiEnd = normalizeHistory(ResolveUtil.getppiData(ppi), ppi);
+        check(Boolean.TRUE.equals(ppiEnd.get("dataEnd")), "valid standalone PPI terminal");
+        check(List.of().equals(BandPacket.map(ppiEnd.get("data")).get("arrayPPIData")), "PPI terminal keeps empty list");
+        byte[] ppiWithRecord = new byte[125];
+        ppiWithRecord[0] = ppiWithRecord[123] = 0x63;
+        ppiWithRecord[124] = (byte) 0xff;
+        Map<String, Object> recovered = normalizeHistory(ResolveUtil.getppiData(ppiWithRecord), ppiWithRecord);
+        check(Boolean.TRUE.equals(recovered.get("dataEnd")), "PPI group followed by a valid terminal");
+        check(((List<?>) BandPacket.map(recovered.get("data")).get("arrayPPIData")).size() == 1,
+                "PPI terminal must retain the group's measurements");
+        byte[] legacySleep = new byte[36];
+        legacySleep[0] = legacySleep[34] = 0x53;
+        legacySleep[35] = (byte) 0xff;
+        check(Boolean.TRUE.equals(parseHistory(legacySleep).get(0).get("dataEnd")), "aligned 34-byte sleep record");
+        byte[] singleMarker = new byte[25];
+        singleMarker[0] = 0x54;
+        singleMarker[24] = (byte) 0xff;
+        check(Boolean.TRUE.equals(parseHistory(singleMarker).get(0).get("dataEnd")), "aligned single-FF trailer");
+    }
+
+    private static void historyPageAcknowledgement() {
+        PacketWindow.Page responseFirst = new PacketWindow.Page();
+        responseFirst.notificationReceived();
+        responseFirst.notificationReceived();
+        responseFirst.observe("MORE_DATA");
+        responseFirst.notificationDelivered();
+        check(responseFirst.readyStatus() == null, "write callback and queued notifications block continuation");
+        responseFirst.acknowledgeWrite();
+        check(responseFirst.readyStatus() == null, "pending parser work still blocks continuation after acknowledgement");
+        responseFirst.observe("COMPLETED");
+        responseFirst.notificationDelivered();
+        check("COMPLETED".equals(responseFirst.readyStatus()), "queued terminal supersedes nonterminal page");
+        responseFirst.observe("UNKNOWN");
+        check("COMPLETED".equals(responseFirst.readyStatus()), "terminal survives a later parser status");
+
+        PacketWindow.Page ackFirst = new PacketWindow.Page();
+        ackFirst.acknowledgeWrite();
+        check(ackFirst.readyStatus() == null, "write callback without evidence cannot finish a history page");
+        ackFirst.observe("UNKNOWN");
+        check(ackFirst.readyStatus() == null, "unknown response cannot resume pagination");
+        ackFirst.observe("MORE_DATA");
+        check("MORE_DATA".equals(ackFirst.readyStatus()), "valid page can continue without claiming completion");
     }
 
     private static void uploadRetriesAndSnapshots() throws Exception {

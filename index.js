@@ -1,4 +1,5 @@
 import { createHistorySync, historyDate, historyTypes } from './src/historySync';
+import { snapshotHistoryUploadConfig, submitHistoryUpload } from './src/serverUpload';
 import { version } from './package.json';
 import { NativeModules, NativeEventEmitter, PermissionsAndroid, Platform } from 'react-native';
 
@@ -12,6 +13,7 @@ export {
     setAutoUploadSleepContextEnabled,
     resetAutoUploadSleepContext,
     uploadData,
+    submitHistoryUpload as uploadHistoryPacket,
     uploadToEndpoint,
 } from './src/serverUpload';
 
@@ -260,7 +262,13 @@ function callHistoryCommand(nativeMethod, mode = 0, startDate = null) {
     nativeMethod(mode, historyDate(startDate, isAndroid));
 }
 
-const historySync = createHistorySync({ subscribe: addBleListener, native: RNBleSdkV8, android: isAndroid });
+const historySync = createHistorySync({
+    subscribe: addBleListener,
+    native: RNBleSdkV8,
+    android: isAndroid,
+    submitUpload: submitHistoryUpload,
+    snapshotUploadConfig: snapshotHistoryUploadConfig,
+});
 export const { syncHistoryByType, syncAllHistory, cancelHistorySync } = historySync;
 
 export function getSdkVersion() { return version; }

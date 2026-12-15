@@ -1,123 +1,126 @@
 # SDK data reliability
 
-This branch adds correlated BLE history requests, bounded packet processing on Android, read-only managed sync, and correlated native HTTP submission. MFC BandContext remains responsible for the persistent outbox, device and account identity, and backend acknowledgement.
+## Install and use
 
-## Install the feature branch
-
-Run from the React Native app directory.
+Install the feature branch in the React Native host, run CocoaPods for iOS, and rebuild the app for each platform. Pin a commit in the host lockfile. An over-the-air JavaScript update cannot install the managed native bridge.
 
 ```sh
 npm install 'git+https://github.com/TalhaSwifter1122/react-native-ble-sdk-v8.git#feat/sdk-data-reliability'
 cd ios && pod install
 ```
 
-Rebuild the host app on each platform. An over-the-air JavaScript update alone cannot install the new bridge methods. Use the lockfile commit SHA for reproducible app builds.
-
-## History and compatibility
-
-Existing history functions still accept `(mode, startDate)` and emit records through `BleEvents.DATA`. Each call sends one command. BandContext can still request mode `2` itself. The SDK serializes writes and holds subsequent writes while a history page is active. It queues up to 64 pending commands. It distinguishes submission, acknowledgement where available, and response reception. On Android, a GATT callback for a write without response is `WRITE_CALLBACK`. It does not imply peripheral acknowledgement.
-
-Native status events use a request ID for each command. For history packets received during a matching active request, `BleEvents.DATA` carries the same ID. The ID is assigned by the bridge and is absent from the band protocol.
-
-| Status | Meaning |
-| --- | --- |
-| `MORE_DATA` | The vendor parser returned a non-terminal flag. At the page level, the bridge emits this status after 750 ms of quiet following the last matching parsed response. The quiet period is a continuation heuristic. |
-| `COMPLETED` | A terminal response was observed for the requested type. |
-| `EMPTY` | A terminal response included an empty history list and the request produced zero records. Android also requires a trailing vendor end marker for an empty payload. This is evidence about the requested range or page. |
-| `UNKNOWN` | The Android history packet had a missing, unrecognized, or ambiguous terminal flag. |
-| `FAILED` | The page was interrupted or could not complete. `reason` can include `PACKET_QUEUE_OVERFLOW`, `PARSER_FAILURE`, `WRITE_FAILED`, `HISTORY_TIMEOUT`, or `DISCONNECTED`. |
-
-On Android, a null `End` falls through to `dataEnd` and `DataEnd`. Missing or ambiguous history flags now yield `dataEnd: false` and `historyStatus: 'UNKNOWN'` instead of a false terminal indication. The bridge waits for stronger evidence until the native timeout. iOS retains the vendor's Boolean `dataEnd`. A command can fail after it has already emitted records. Keep accepted records and mark that history run incomplete.
-
-The native write timeout is 6 seconds and the native history timeout is 15 seconds from submission. Android bounds outstanding notifications across parsing and bridge delivery with 512 slots. Overflow invalidates the connection's packet stream and uses the existing reconnect path. Parser exceptions interrupt the stream. Android reconnects using its existing backoff. For an iOS history interruption, wait for the disconnect event and reconnect the same band before replaying. Timeouts, overflow, and parser failure are failed retrievals. Recovery starts again in mode `0` with the original date boundary. Existing explicit erase APIs are separate from this path.
-
-### BandContext integration
-
-For an existing paginator, consume `DATA` as before. Use the correlated page status when available, with the existing Boolean path for older native builds. Apply the mode `2` continuation in exactly one place. When a page fails, close the matching run as incomplete and retry from the beginning after reconnecting to the same device. Replayed data can contain duplicates. Use stable record identity in the outbox or backend and use the measurement time when the source provides one.
+`get…History(mode, startDate)` still sends one low-level command. Apps can continue to listen to `BleEvents.DATA`, `BleEvents.HISTORY_STATUS`, and `BleEvents.COMMAND_STATUS`. A legacy paginator remains responsible for its own mode-2 requests. Use one paginator on a connection.
 
 ```js
-const historyStatus = BleSdk.addBleListener(BleSdk.BleEvents.HISTORY_STATUS, page => {
-  if (page.requestId !== activePageId) return;
-  if (page.status === 'FAILED') finishIncomplete(page.reason);
-  if (page.status === 'MORE_DATA') requestNextPage();
-  if (page.status === 'COMPLETED' || page.status === 'EMPTY') finishPageSequence();
-});
-```
+import { syncHistoryByType } from 'react-native-ble-sdk-v8';
 
-Capture `activePageId` from the matching `COMMAND_STATUS` event at `QUEUED` when using low-level calls and issue one history request at a time. Remove subscriptions at the end of the owning context.
-
-For managed sync, subscribe to `DATA` before starting. Feed packets into the same RN outbox. Disable BandContext's own mode `2` scheduling for that run. Managed calls resolve with counts and page outcomes.
-
-```js
-const report = await BleSdk.syncHistoryByType(28, {
-  startDate: monthStart,
-  maxPages: 25,
+const result = await syncHistoryByType(28, {
+  // Backend-supplied, inclusive measurement date for this device and type.
+  startDate: new Date(2026, 11, 14),
+  deviceId: registeredDeviceId,
+  bandId: connectedBand.uuid, // Optional native identity check.
+  checkpointScope: accountId,
+  checkpointStore, // Optional app persistence with async get(key) and set(key, isoDate).
+  maxPages: 100,
+  timeoutMs: 30000,
   retries: 1,
+  upload: {
+    baseUrl: configuredBaseUrl,
+    endpoint: configuredUploadEndpoint,
+    authToken: currentAuthorization,
+    retryCount: 2,
+    // Supply this when the current backend already returns a durable receipt.
+    confirmAcknowledgement: event => confirmsExistingBackendReceipt(event.response),
+  },
+  onProgress: report => updateSyncStatus(report),
+  onDiagnostic: diagnostic => recordHistoryDiagnostic(diagnostic),
 });
-// report = { dataType: 28, status: 'COMPLETED', pages: 2, records: 76 }
+
+if (result.overallStatus === 'COMPLETED') refreshHistory();
 ```
 
-`syncAllHistory(options)` runs the supported bridge types in sequence and stops on the first failure. Android skips the distinct manual SpO₂ stream. Managed reads use only modes `0` and `2` and require a rebuilt native app. Options include `maxPages` from 1 to 100, `timeoutMs` per page up to 120000 with a 20000 default, and `retries` from 0 to 2 with a zero default. The managed retry policy covers rejection from a full command queue before the write was submitted. A failed submitted read requires caller-controlled recovery. `cancelHistorySync()` returns whether a managed run was active and rejects that run with `CANCELLED`. If native work was already submitted, cancellation closes the link to discard outstanding responses. Stop a run on device or account switch and avoid starting separate history reads or enabling realtime measurements during the managed run.
+Omit `confirmAcknowledgement` when the integration uses HTTP 2xx as its acknowledgement boundary. Catch rejections and inspect `error.code` and `error.result`. On device or account change, call `cancelHistorySync()`. After a link interruption, wait for the same band to reconnect before restarting from mode 0 and the last confirmed date.
 
-## Upload contract
+Choose one upload owner per managed call.
 
-`uploadData(payload, config?)` and `uploadToEndpoint(endpoint, data, config?)` submit one native HTTP job. Both accept overrides for `baseUrl`, `authToken`, `deviceId`, `timeoutMs`, and `retryCount`. `uploadData` also uses `endpoint`. The job captures the configuration and request body when submitted. Automatic HTTP retries reuse that snapshot, including the authorization and device identity, after global configuration changes. For queued uploads from another identity, BandContext should submit only after it can supply the corresponding authenticated config.
+| Integration | Behaviour |
+| --- | --- |
+| `upload: { … }` | The SDK selects records, submits to the existing native endpoint, and waits for correlated acknowledgements. Existing DATA observers can continue to update the UI. |
+| `upload: async packet => …` | The app can persist the selected packet and its `clientUploadId` in a durable outbox before delivery. Resolve only after backend acknowledgement. Use `uploadHistoryPacket(packet, config)` for an acknowledgement-aware native submission. |
+| No `upload` and no native auto-upload | Existing app-managed DATA upload continues. The result reports `PENDING_UPLOAD` with `uploadStatus: 'EXTERNAL'`. The app tracks its own acknowledgements. |
+| No `upload` and native auto-upload enabled | The bridge tags its packets with `historyUploadOwner: 'NATIVE'` and the SDK correlates native HTTP outcomes. Local date selection, persistent record acknowledgement, and checkpoint persistence belong to the SDK-owned or durable app integration. |
 
-```js
-await BleSdk.uploadData({
-  ...outboxItem.payload,
-  clientUploadId: outboxItem.id,
-  clientAttemptId: attemptId,
-  clientSyncId: syncId,
-}, {
-  baseUrl: serverBaseUrl,
-  authToken: activeAccountAuthorization,
-  deviceId: outboxItem.deviceId,
-  retryCount: 0,
-});
-```
+Packets selected for the SDK upload route carry `historyUploadOwner: 'SDK'` on the DATA event. Existing `uploadData` ignores both ownership tags. An app that uploads using its own HTTP client should check the owner before adding DATA events to its outbox. SDK-owned upload does not enable the realtime stream or native auto-upload.
 
-The JS promise covers bridge submission. `BleUploadStatus` reports request and terminal HTTP stages. The configured `onRequest`, `onSuccess`, and `onError` callbacks receive the original IDs at the event top level, including overflow and serialization failures. A synchronous bridge submission error emits an error callback and rejects the JS promise. Handle both using `clientAttemptId` to avoid processing the same failure twice. The request event keeps the existing body for callback consumers and omits the authorization header. Treat upload status as application data because it can include health records.
+## Page lifecycle
 
-The native queue has 1024 outstanding jobs and four active workers or requests. Optional native retries are capped at three, with backoffs of 500 ms, 1 second, and 2 seconds. Transport failures, HTTP 408, 429, and 5xx may be retried. Permanent HTTP failures and redirects end the attempt. A timeout can occur after the server receives a body. Keep retry policy and record idempotency in BandContext or the backend. `stage: 'success'` and `deliveryStatus: 'HTTP_ACCEPTED'` represent HTTP 2xx acceptance. Database commitment requires an application-level acknowledgement.
+1. The managed reader reserves the history cursor for a device, type, and session. Native commands are queued and correlated by individual request ID. One request can produce multiple packets and one packet can contain multiple records.
+2. Android binds a matching notification to the active command at receipt. The command waits for its outstanding history notifications to finish parsing and emitting. iOS processes notifications on the CoreBluetooth queue used by the bridge and binds callbacks to the active peripheral and command.
+3. A terminal page status follows a valid terminal frame and the native write callback. Android writes without response may have a local write callback, which does not establish peripheral acknowledgement. Matching accepted packets and their separate upload events reach React Native.
+4. An explicit non-terminal vendor flag with parsed records starts the 750 ms quiet interval. After write acknowledgement and a quiet, drained page, the bridge emits `MORE_DATA`. JavaScript issues mode 2 with no date. The timeout, the quiet interval, and the safety limit never generate a terminal flag.
+5. A replayed page or two consecutive distinct pages without a new identified measurement can stop the session with `NO_PROGRESS`. Exact duplicates within a page or alongside new records allow the read to continue.
+6. An unfinished submitted cursor is released by interrupting the link. The next run restarts in mode 0. Firmware supplies no request ID, so a same-opcode notification arriving after a later same-type write on the same link cannot always be distinguished. The quiet window and firmware page timing still need hardware validation.
 
-Native auto-upload remains an explicit legacy opt-in. BandContext's outbox path uses explicit submission. Neither managed sync nor individual history calls enable uploads or alter firmware monitoring.
+`syncAllHistory(options)` reads one supported type at a time and rejects on the first failure. `maxPages` defaults to 25 and accepts 1–100. The managed per-request timeout defaults to 20 seconds and accepts 1–120000 ms. The standalone native command timeout is 15 seconds and the native write timeout is 6 seconds. `retries` accepts 0–2 and applies to a full queue before submission. Resubmitting a continuation after an uncertain write could skip data.
 
-## Capabilities, monitoring, and diagnostics
+Each result preserves `dataType`, `status`, `pages`, and `records` and adds the device and session identifiers, start date, request and submission counts, packet and unique-record counts, upload acknowledgements, and separate BLE, upload, and overall statuses. `PAGE_LIMIT`, `NO_PROGRESS`, `TIMEOUT`, `DISCONNECTED`, `CANCELLED`, and malformed responses carry a partial result on the rejection. A BLE-complete read can still reject with `UPLOAD_FAILED`. `onDiagnostic` reports correlated event names, counts, flags, and error codes, without measurement contents or authentication headers. Raw BLE capture and upload callbacks carry application data and should be handled separately.
 
-`getSdkVersion()` returns the installed package version. `getDeviceCapabilities()` returns bundled SDK history support and the observed firmware version after a `getDeviceVersion()` response. The firmware support field remains `UNVERIFIED` because a command builder can exist for a feature the connected firmware does not implement.
+## Vendor protocol findings
 
-`getMonitoringConfiguration('heartRate' | 'spo2' | 'temperature' | 'hrv')` reads one configuration. It returns `DISABLED` when the vendor reports mode zero, `AVAILABLE` with vendor settings when a mode is available, `UNAVAILABLE` when the bridge or reported mode is unavailable, `UNSUPPORTED` for unsupported sensor names, and `FAILED` on retrieval failure. Vendor-specific interval and schedule fields are preserved. A disabled monitor may still have earlier history. An empty read does not establish monitoring state or firmware support.
+The bundled iOS V8 header and the X3 demo specify mode 0 for the initial read and mode 2 for the next page. Android JAR builders encode the same mode byte. The iOS header describes an exact-match date cursor. Android encodes local wall-clock components, with day precision for total activity and no date field for activity mode. iOS receives the ISO instant and the vendor builder converts it to local calendar components. These builder capabilities do not establish that firmware applies a selected date on all types.
 
-```js
-const subscription = BleSdk.addBleListener(BleSdk.BleEvents.SDK_DIAGNOSTIC, event => {
-  recordSyncCounters(event.platform, event.reason, event.counters);
-});
-const counters = await BleSdk.getSyncDiagnostics();
-```
+| Type | Android opcode | iOS opcode | Record bytes used to validate terminal framing |
+| --- | --- | --- | --- |
+| 25 Total activity | `51` | `51` | Android 26 or 27, iOS 27 |
+| 26 Detail activity | `52` | `52` | 25 |
+| 27 Detail sleep | `53` | `53` | 34 or 130 |
+| 28 Continuous HR | `54` | `54` | 24 |
+| 29 Single HR | `55` | `55` | 10 |
+| 30 Activity mode | `5c` | `5c` | Android 25, iOS 25 or 26 |
+| 41 HRV | `56` | `56` | 15 |
+| 45 Automatic SpO₂ | `66` | `66` | 10 |
+| 46 Manual SpO₂ | Shared legacy read | `60` | iOS 10 |
+| 48 Temperature | `62` | `62` | 11 |
+| 81 Sleep and activity | `6b` | `6b` | 130 |
+| 82 PPI/RR | `63` | `63` | Android variable-length data, iOS 123. A complete 123-byte group with a two-byte terminal trailer is supported on both. |
 
-Counters include raw, parsed, unparsed and dropped packets, parser errors, extracted records, page outcomes, timeouts, explicit history queue retries, and scheduled Android reconnects when observed. Zero-valued counters may be absent until first use. `resetSyncDiagnostics()` clears process-local counters. Diagnostic events exclude authorization, raw health payloads, and device identifiers. `RAW_PACKET`, `DATA`, and upload callbacks are separate app data paths.
+The Android PPI resolver returns an empty list when it sees trailing FF. The bridge decodes the complete group separately when that marker follows the validated 123-byte layout. The Android JAR can return `dataEnd=true` for undersized payloads. The iOS binary can do so for misaligned lengths even without a terminal marker. The bridge accepts standalone opcode-plus-FF markers and valid vendor-flagged data with a record-aligned trailer. Android resolvers that use trailing FF also support a single FF at the expected record boundary. Keep `vendorDataEnd` and the normalized `dataEnd` for diagnosis. The iOS binary emits `arrayHrvData` and `arrayemperatureData`; the bridge now makes them available under their canonical keys while retaining the vendor keys.
 
-## Vendor findings and limits
+Synthetic parser probes establish accepted formats and reject several false completion cases. Any alternate terminal layouts emitted by target firmware need captured packets. The QA aggregate of 1,139 uploads and the 25 Detail Activity packets under one request ID cannot establish either the page count or which terminal layouts the band sent.
 
-- **SpO₂.** The bundled Android JAR's `BleSDK.Oxygen_data` writes opcode `0x66`. The same opcode dispatches to `ResolveUtil.GetAutomaticSpo2Monitoring` and returns Android type 68, normalized to type 45. The JAR contains a separate `getBloodoxygen` resolver for raw type 55, but the inspected parser dispatch and public builders did not establish a distinct Android manual read. The old Android manual API still sends the shared request. The iOS header and binary expose distinct commands and response types 45 and 46. Verify both against the target firmware.
-- **Sleep.** Type 27 is detail sleep and exposes `arraySleepQuality` and `sleepUnitLength`. The Android resolver emits units of 1 or 5 minutes depending on the record layout. Type 81 carries `Sleep_level` and separate `ActivityData`; the existing Android bridge uses one-minute combined epochs. The bridge's stage remapping and duration logic are still the existing behavior. JavaScript sleep context now rejects invalid dates and skips missing stages. A 2× difference cannot be attributed to stage mapping or epoch length without paired raw sessions from the same firmware. Keep the reported total, stage-count times unit, session boundaries, awake durations, and activity cadence available for comparison.
-- **Dates and sensor values.** Measurement dates remain vendor wall-clock strings. Packet receipt timestamps remain in the existing `2.0-native` schema and are separate from the record's time. Android captures the receipt timezone before asynchronous parsing. iOS accepts the fractional ISO dates produced by JavaScript. Where the band emits no offset, the actual historical timezone cannot be recovered. Existing opt-in transforms still apply. Missing raw sensor values remain missing and zero remains a value.
-- **Correlation and replay.** The firmware sends no SDK request ID. The bridge fences old connections and Android notifications timestamped before write submission. Late same-type notifications received after a later write on the same link can still be ambiguous. The page quiet period needs firmware validation. The SDK does not promise exactly-once delivery or backend deduplication.
-- **Separate validation work.** Per-firmware capability negotiation, a proven distinct Android manual SpO₂ read, verified sleep epoch mappings, and backend commit acknowledgement remain outside this implementation.
+Android type 46 remains unsupported as a separate managed stream. The public legacy manual SpO₂ wrapper retains its shared automatic command. Type 27 and type 81 are separate vendor histories. Type 81 includes activity epochs alongside sleep epochs. Overlapping nights are expected and cross-type deduplication would risk losing activity information. The existing stage and duration transformations remain in use.
 
-## Verification
+## Date selection, recovery, and delivery
 
-- `npm test` passed 14 tests covering managed history, timeout, delayed results, failure propagation, pagination, month and timezone boundaries, and upload bridge behavior. Use Node 22.15 or later.
-- `tests/run-android-host.sh` passed four regression groups covering the packet window, real bundled vendor parser dispatch and malformed input, history flags, normalization, and native Android uploader with an in-process HTTP interceptor. Set `V8_HOST_CLASSPATH` to OkHttp 4.12.0, Okio JVM, Kotlin stdlib, and an org.json JAR and run with JDK 17 or later.
-- Android bridge sources compiled with JDK 17 against Android API 35 and cached React Android 0.88.2 dependencies. Full Gradle assembly was blocked by sandbox restrictions on Gradle's file-lock socket.
-- iOS bridge sources compiled as arm64 objects against the Xcode 26.2 iPhoneOS SDK and cached React Native headers. The demo's full build failed in Interface Builder with “iOS 26.2 Platform Not Installed.” The host React Native app was unavailable for linking and runtime tests.
+For SDK-owned uploads, start at the latest position and filter using the measurement date. This bypasses ambiguous firmware date seeks. Use the requested local calendar day inclusively. Keep one additional day for grouped records that may span midnight. Keep records with unverified dates and withhold checkpoint advancement when those dates could hide a newer reading. History traversal continues through older records until a terminal or incomplete outcome. The app-controlled legacy route still supplies the vendor date on mode 0.
 
-Before rollout, test on physical JCV8 devices with the app's supported Android and iOS versions.
+Checkpoints are keyed by account scope, registered device, optional band ID, and type. The optional store advances only after valid BLE completion and every required upload acknowledgement. When there is an existing checkpoint, a run with a later manually selected start date does not advance it. Reuse the confirmed date for overlap on restart. Exact record identity includes the device/type scope, timestamp, and measurement content, including PPI/RR arrays and activity totals. Records with uncertain identity are kept. A bounded process-local cache remembers acknowledged records. Apps can implement optional async `hasAcknowledgedRecord(identity)` and `acknowledgeRecord(identity)` hooks for durable deduplication. Treat record identities as health data and keep them out of logs.
 
-1. Record firmware version and read HR, HRV, SpO₂, temperature, sleep, and PPI from a known range. Compare packet and record counts against the band and backend.
-2. Verify known-empty ranges, explicit end markers, multi-page reads, delayed notifications, and absent responses. Confirm that a timeout is reported as failure.
-3. Exercise link loss, cancellation, notification overload, and device switching while reading. Reconnect and replay with mode `0` and the original date. Verify that outbox deduplication absorbs the replay.
-4. Compare paired Type 27 and 81 sleep from the same nights. Check epoch units, stage values, awake time, activity samples, and total duration across midnight and month boundaries.
-5. Verify automatic and manual SpO₂ with distinguishable measurements. Read the monitoring configuration for all four sensors and compare it with known enabled and disabled settings.
-6. Switch devices and accounts while a retry is pending. Confirm request correlation, snapshot identity, backend acknowledgement, and outbox isolation. Keep automatic upload disabled in that integration.
+Native upload configuration and request content are captured when a job is queued. Native retries reuse the original body and `clientUploadId`, with up to three retries for transport failures, HTTP 408, 429, or 5xx. JS SDK-owned delivery sends a completion packet after preceding measurement uploads acknowledge, including when selection leaves its record array empty. Rejected or timed-out uploads produce a partial result. Use a durable outbox for pending packets that must survive process termination or band retention limits. With the built-in in-memory route, replay from the last confirmed date; the SDK cannot reconstruct a packet after the process is gone and the band has overwritten the data.
+
+`uploadData(payload, config?)` and `uploadToEndpoint(endpoint, data, config?)` still acknowledge bridge submission. `BleUploadStatus` retains correlation fields, `request`, `success`, and final `error` stages. HTTP 2xx means transport acceptance. Use existing application-level receipt validation when database commitment is required.
+
+No endpoint or required request field changed. For durable end-to-end guarantees, the backend should deduplicate by device, type, measurement time, and content. If it supports request idempotency, reuse the outbox packet ID on ambiguous retry and return the original durable outcome. A backend checkpoint should advance only after the complete run is confirmed and all applicable writes are durable. This is a proposed backend contract, separate from the current upload endpoint.
+
+## Capability and monitoring APIs
+
+`getSdkVersion()` returns the installed version. `getDeviceCapabilities()` reports the bundled bridge capabilities and the observed firmware version after `getDeviceVersion()`. Vendor command availability alone leaves firmware support `UNVERIFIED`.
+
+`getMonitoringConfiguration('heartRate' | 'spo2' | 'temperature' | 'hrv')` reports `DISABLED`, `AVAILABLE`, `UNAVAILABLE`, `UNSUPPORTED`, or `FAILED`. A disabled monitor can have stored measurements. An empty history alone cannot establish a monitoring configuration.
+
+Subscribe to `BleEvents.SDK_DIAGNOSTIC` or call `getSyncDiagnostics()` for native packet, parser, queue, history, timeout, and reconnect counters. `resetSyncDiagnostics()` clears the process-local counters. The history-specific `onDiagnostic` callback adds the session and request context.
+
+## Verification and manual QA
+
+- `npm test` passed 26 tests. Use Node 22.15 or later.
+- Run `sh tests/run-android-host.sh` with JDK 17+ and `V8_HOST_CLASSPATH` pointing to OkHttp 4.12, Okio JVM, Kotlin stdlib, and org.json. Six host test groups passed. The harness exercises real Android JAR parser framing, packet admission, write acknowledgement ordering, and HTTP retry correlation.
+- Android SDK bridge sources compiled with JDK 17 against Android API 35 and React Android 0.88.2. iOS bridge sources compiled and archived with the vendor library for arm64 against the iPhoneOS 26.2 SDK and installed React Native headers. Full host-app assembly, physical-band sync, and live backend acknowledgement remain unverified.
+
+Before rollout, use JCV8B E2D73C on Android and a V8 band on iOS.
+
+1. Record the firmware version and account/device identifiers. Fetch all supported types with verbose diagnostics and an authenticated QA backend. Compare actual request counts, page counts, packet counts, and measurements under each request ID.
+2. Exercise a known empty history, a one-page history, and histories large enough to require at least two pages, including PPI. Confirm mode ordering, any trailer layout differences, a terminal DATA event and upload, and completion only after acknowledgement.
+3. Disconnect before write acknowledgement and during a response burst. Cancel with a continuation pending. Force a timeout and a small page limit. Confirm the partial status, cursor release, unchanged checkpoint, and safe mode-0 replay.
+4. Submit from a confirmed date near midnight. Verify older records and grouped overlap, valid empty terminal uploads, both sleep types, same-time PPI groups with different intervals, and changed activity totals at an existing timestamp.
+5. Fail the backend before and during terminal upload. Verify bounded retries, stable IDs, preserved checkpoints, and duplicate protection after acknowledgement loss and app restart with a durable outbox. Repeat using the native auto-upload and external app-managed routes separately.
+6. Capture consented raw diagnostic frames if any history stops without a valid marker. Compare terminal bytes, packet spacing, vendor flags, and native statuses. Check Android automatic SpO₂ and iOS automatic and manual SpO₂ as distinct capability cases.

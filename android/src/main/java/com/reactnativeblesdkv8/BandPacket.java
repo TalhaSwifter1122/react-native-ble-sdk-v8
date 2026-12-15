@@ -1,10 +1,13 @@
 package com.reactnativeblesdkv8;
 
+import com.jstyle.blesdkv8.other.ResolveUtil;
+
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -154,6 +157,7 @@ final class BandPacket {
 
         Object content = first(vendor, "Data", "dicData");
         if (history) {
+            packet.put("vendorDataEnd", rawEnd);
             packet.put("historyStatus", end == null ? "UNKNOWN" : end ? "COMPLETED" : "MORE_DATA");
         }
         Map<String, Object> data = new LinkedHashMap<>(map(content));
@@ -226,6 +230,7 @@ final class BandPacket {
         Object date = first(raw, "date", "Date", "time", "Time", "measureTime", "MeasureTime");
         Object groupCount = first(raw, "groupCount", "GroupCount", "group_count");
         Object currentIndex = first(raw, "currentIndex", "CurrentIndex", "current_index");
+        if (raw.containsKey("serial_number")) group.put("serial_number", raw.get("serial_number"));
         if (groupCount != null) group.put("groupCount", groupCount);
         if (currentIndex != null) group.put("currentIndex", currentIndex);
         group.put("arrayPPIData", values);
@@ -308,6 +313,70 @@ final class BandPacket {
             case 127: return "arrayPPIData";
             default: return null;
         }
+    }
+
+    // ResolveUtil in blesdk_2301.jar reports completion for many undersized
+    // buffers. Require the stream-specific marker at a record boundary.
+    static void validateHistoryFrame(Map<String, Object> normalized, int rawType, byte[] frame,
+                                     long receivedAtMs, ZoneId zone) {
+        String key = historyKey(rawType);
+        if (key == null) return;
+        Map<String, Object> body = map(normalized.get("data"));
+        Object content = body.get(key);
+        boolean ended = Boolean.TRUE.equals(normalized.get("dataEnd"));
+        if (!ended) {
+            if (!(content instanceof List) || ((List<?>) content).isEmpty()) {
+                normalized.put("historyStatus", "UNKNOWN");
+                normalized.put("historyRejectionReason", "INVALID_HISTORY_RECORDS");
+            }
+            return;
+        }
+        int records = content instanceof List ? ((List<?>) content).size() : 0;
+        if (content instanceof List && historyTerminalFrame(rawType, frame, records)) return;
+        // The Android PPI resolver returns before decoding records whenever
+        // it sees FF. A full V8 PPI group followed by its opcode/FF trailer
+        // can be decoded separately without altering the original end flag.
+        if (rawType == 127 && content instanceof List && records == 0
+                && historyTerminalFrame(rawType, frame, 1)) {
+            Object recovered = ResolveUtil.getppiData(Arrays.copyOf(frame, frame.length - 2)).get("dicData");
+            if (recovered instanceof List && ((List<?>) recovered).size() == 1
+                    && ((List<?>) recovered).get(0) instanceof Map) {
+                body.put(key, Collections.singletonList(ppiGroup(map(((List<?>) recovered).get(0)), receivedAtMs, zone)));
+                return;
+            }
+        }
+        normalized.put("dataEnd", false);
+        normalized.put("historyStatus", "UNKNOWN");
+        normalized.put("historyRejectionReason", content instanceof List
+                ? "INVALID_TERMINAL_FRAME" : "INVALID_TERMINAL_RECORDS");
+    }
+
+    private static boolean historyTerminalFrame(int type, byte[] frame, int records) {
+        if (frame.length < 2 || frame[frame.length - 1] != (byte) 0xff) return false;
+        // A standalone end frame repeats the history opcode before FF.
+        if (records == 0) return frame.length == 2;
+        int trailer = frame.length - 2;
+        boolean opcodeTrailer = frame[trailer] == frame[0];
+        // Some fixed-width Android resolvers recognize a single FF after the
+        // last record. Prefer record-aligned pairs when checking either form.
+        int singleMarker = frame.length - 1;
+        switch (type) {
+            case 24: return opcodeTrailer && (trailer == 26L * records || trailer == 27L * records);
+            case 25: return terminalAt(25L * records, trailer, opcodeTrailer, singleMarker);
+            case 29: return opcodeTrailer && trailer == 25L * records;
+            case 26: return opcodeTrailer && (trailer == 34L * records || trailer == 130L * records);
+            case 121: return terminalAt(130L * records, trailer, opcodeTrailer, singleMarker);
+            case 27: return terminalAt(24L * records, trailer, opcodeTrailer, singleMarker);
+            case 28: case 55: case 68: return terminalAt(10L * records, trailer, opcodeTrailer, singleMarker);
+            case 42: return terminalAt(15L * records, trailer, opcodeTrailer, singleMarker);
+            case 59: case 62: return terminalAt(11L * records, trailer, opcodeTrailer, singleMarker);
+            case 127: return opcodeTrailer && records == 1 && trailer == 123;
+            default: return false;
+        }
+    }
+
+    private static boolean terminalAt(long boundary, int trailer, boolean opcodeTrailer, int singleMarker) {
+        return boundary == singleMarker || (opcodeTrailer && boundary == trailer);
     }
 
     private static Map<String, Object> historyRecord(Map<String, Object> raw, int type,

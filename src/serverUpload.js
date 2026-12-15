@@ -142,6 +142,7 @@ export function resetAutoUploadSleepContext() {
 
 // The caller owns persistence and replay. Optional config belongs to this submission only.
 export async function uploadData(blePayload, config = {}) {
+    if (blePayload?.historyUploadOwner === 'SDK' || blePayload?.historyUploadOwner === 'NATIVE') return;
     const native = _ensureNativeSupport();
     _ensureUploadStatusListener();
 
@@ -167,6 +168,45 @@ export async function uploadData(blePayload, config = {}) {
         _reportSubmissionError(blePayload);
         throw error;
     }
+}
+
+export function snapshotHistoryUploadConfig(config) {
+    return { ..._serverConfig, retryCount: 1, ...config };
+}
+
+// Submit one SDK-owned history packet and wait for the native transport's
+// final acknowledgement. The native uploader retries the same body and ID.
+export function submitHistoryUpload(payload, config = {}) {
+    const native = _ensureNativeSupport();
+    const snapshot = snapshotHistoryUploadConfig(config);
+    const emitter = new NativeEventEmitter(native);
+    return new Promise((resolve, reject) => {
+        let timer;
+        const finish = (failure, event) => {
+            clearTimeout(timer);
+            subscription.remove();
+            if (failure) reject(failure);
+            else resolve(event);
+        };
+        const subscription = emitter.addListener(UPLOAD_STATUS_EVENT, event => {
+            if (event?.clientUploadId !== payload.clientUploadId) return;
+            if (event.stage === 'error') finish(new Error(event.message || 'Native upload failed'));
+            if (event.stage === 'success') finish(null, event);
+        });
+        const timeout = Math.min(120000, Math.max(1000, Number(snapshot.timeoutMs) || 30000));
+        const attempts = 1 + Math.min(3, Math.max(0, Number(snapshot.retryCount) || 0));
+        timer = setTimeout(() => finish(new Error('Native upload acknowledgement timed out')), timeout * attempts + 15000);
+        try {
+            native.uploadDataWithConfig(payload, _toNativeConfig(snapshot));
+        } catch (failure) {
+            finish(failure);
+        }
+    }).then(async event => {
+        if (config.confirmAcknowledgement && !(await config.confirmAcknowledgement(event))) {
+            throw new Error('Backend acknowledgement was not confirmed');
+        }
+        return event;
+    });
 }
 
 export async function uploadToEndpoint(endpoint, data, config = {}) {

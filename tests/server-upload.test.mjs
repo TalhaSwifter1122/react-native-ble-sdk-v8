@@ -73,3 +73,24 @@ test('synchronous bridge submission errors report the original IDs', async () =>
         clientUploadId: 'outbox-1', clientAttemptId: 'try-1', clientSyncId: 'cycle-1',
     });
 });
+
+test('manual listener skips a history packet that another upload route owns', async () => {
+    const count = submissions.length;
+    await uploadData({ dataType: 82, dataEnd: true, historyUploadOwner: 'NATIVE' });
+    await uploadData({ dataType: 82, dataEnd: true, historyUploadOwner: 'SDK' });
+    assert.equal(submissions.length, count);
+});
+
+test('SDK history submission waits for the matching acknowledgement and validates it', async () => {
+    const { submitHistoryUpload } = await import('../src/serverUpload.js');
+    const id = 'owned-history-fixture';
+    const config = { deviceId: 'fixture', confirmAcknowledgement: event => event.response.body.committed };
+    const pending = submitHistoryUpload({ clientUploadId: id, dataEnd: true, data: { arrayPPIData: [] } }, config);
+    emitter.emit('BleUploadStatus', { clientUploadId: 'stale', stage: 'error' });
+    emitter.emit('BleUploadStatus', { clientUploadId: id, stage: 'success', response: { body: { committed: true } } });
+    assert.equal((await pending).clientUploadId, id);
+    assert.equal(submissions.at(-1).config.retryCount, 1);
+    const rejected = submitHistoryUpload({ clientUploadId: id, dataEnd: true }, config);
+    emitter.emit('BleUploadStatus', { clientUploadId: id, stage: 'success', response: { body: { committed: false } } });
+    await assert.rejects(rejected, /Backend acknowledgement was not confirmed/);
+});

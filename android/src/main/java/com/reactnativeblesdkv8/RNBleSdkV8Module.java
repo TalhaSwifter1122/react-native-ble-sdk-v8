@@ -183,15 +183,25 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
     private final java.util.concurrent.ConcurrentHashMap<String, Long> diagnostics =
             new java.util.concurrent.ConcurrentHashMap<>();
     private Command activeCommand;
+    private String historySessionId;
+    private int historySessionType;
+    private int historySessionOpcode;
+    private boolean continuationReady;
+    private boolean historyCursorOpen;
 
     private static final class Command {
         final String id;
         final int type;
         final java.util.function.Supplier<byte[]> bytes;
-        long submittedAt;
         long records;
-        String historyStatus;
-        boolean acknowledged;
+        int packets;
+        final PacketWindow.Page page = new PacketWindow.Page();
+        int opcode;
+        boolean history;
+        int mode;
+        String sessionId;
+        boolean managedUpload;
+        long timeoutMs = HISTORY_TIMEOUT_MS;
         boolean withResponse;
 
         Command(String id, int type, java.util.function.Supplier<byte[]> bytes) {
@@ -652,9 +662,42 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         enqueueHistory(type, mode, date, requestId);
     }
 
+    @ReactMethod
+    public void requestManagedHistoryPage(int type, int mode, String date, String requestId,
+                                          String sessionId, double timeoutMs, boolean managedUpload) {
+        if ((mode != 0 && mode != 2) || sessionId == null || requestId == null) {
+            historyEvent(new Command(requestId, type, () -> null), "FAILED", "INVALID_HISTORY_REQUEST");
+            return;
+        }
+        enqueueHistory(type, mode, date, requestId, sessionId, (long) timeoutMs, managedUpload);
+    }
+
+    @ReactMethod
+    public void releaseHistorySession(String sessionId) {
+        mainHandler.post(() -> {
+            if (sessionId == null || !sessionId.equals(historySessionId)) return;
+            if (historyCursorOpen || (activeCommand != null && sessionId.equals(activeCommand.sessionId))) {
+                failLink("Incomplete band history session released", true);
+            } else {
+                historySessionId = null;
+            }
+        });
+    }
+
     private void enqueueHistory(int type, int mode, String date, String requestId) {
-        enqueue(new Command(requestId == null ? UUID.randomUUID().toString() : requestId,
-                (mode & 0xff) == 0x99 ? -1 : type, () -> historyBytes(type, mode, date)));
+        enqueueHistory(type, mode, date, requestId, null, HISTORY_TIMEOUT_MS, false);
+    }
+
+    private void enqueueHistory(int type, int mode, String date, String requestId,
+                                String sessionId, long timeoutMs, boolean managedUpload) {
+        Command command = new Command(requestId == null ? UUID.randomUUID().toString() : requestId,
+                (mode & 0xff) == 0x99 ? -1 : type, () -> historyBytes(type, mode, date));
+        command.history = true;
+        command.mode = mode;
+        command.sessionId = sessionId;
+        command.timeoutMs = Math.max(1, Math.min(120000, timeoutMs));
+        command.managedUpload = managedUpload;
+        enqueue(command);
     }
 
     private byte[] historyBytes(int type, int mode, String date) {
@@ -985,7 +1028,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
     // ── DataListener2301 ─────────────────────────────────────────────────────
 
     private void deliverPacket(BluetoothGatt gatt, PacketWindow.Stream stream,
-                               Map<String, Object> packet, long receivedNanos) {
+                               Map<String, Object> packet, Command receivedFor) {
         if (gatt != bluetoothGatt || disconnecting || stream.isInterrupted()) {
             count("droppedPackets", 1);
             return;
@@ -1000,22 +1043,35 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         int recordCount = records instanceof List ? ((List<?>) records).size() : 0;
         count("recordsExtracted", recordCount);
         Command command = activeCommand;
-        if (command != null && command.type == ((Number) packet.get("dataType")).intValue()
-                && receivedNanos >= command.submittedAt && (key != null || command.type == 16)) {
+        boolean autoUpload = uploader.isEnabled();
+        if (command != null && command == receivedFor
+                && command.type == ((Number) packet.get("dataType")).intValue()
+                && (key != null || command.type == 16)) {
             packet.put("requestId", command.id);
             command.records += recordCount;
+            command.packets++;
             commandEvent(command, "RESPONSE_RECEIVED");
             String status = command.type == 16 ? "COMPLETED" : (String) packet.get("historyStatus");
             if (status == null) status = "UNKNOWN";
             if ("COMPLETED".equals(status) && records instanceof List && command.records == 0) status = "EMPTY";
             if (command.type != 16) packet.put("historyStatus", status);
-            command.historyStatus = status;
-            mainHandler.removeCallbacks(historyIdle);
-            if (!"UNKNOWN".equals(status)) {
-                mainHandler.postDelayed(historyIdle, "MORE_DATA".equals(status) ? HISTORY_IDLE_MS : 0);
+            // A terminal frame can arrive before the write callback.
+            command.page.observe(status);
+            if (key != null) {
+                boolean accepted = !"UNKNOWN".equals(status);
+                if (!accepted) autoUpload = false;
+                if (command.managedUpload) {
+                    autoUpload = false;
+                    packet.put("historyUploadOwner", "SDK");
+                } else if (autoUpload) {
+                    packet.put("historyUploadOwner", "NATIVE");
+                    packet.put("clientUploadId", command.id + ":" + command.packets);
+                }
             }
+        } else if (key != null && (packet.containsKey("historyRejectionReason") || receivedFor != null)) {
+            autoUpload = false;
         }
-        uploader.autoUpload(packet);
+        if (autoUpload) uploader.autoUpload(packet);
         emitEvent("RNBleSdkV8.data", mapToWritableMap(packet));
     }
 
@@ -1140,12 +1196,16 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
     private void historyEvent(Command command, String status, String reason) {
         count("historyTerminalEvents", 1);
         emitEvent("BleHistoryStatus", mapToWritableMap(BandPacket.fields("requestId", command.id,
-                "dataType", command.type, "status", status, "reason", reason, "records", command.records)));
+                "dataType", command.type, "status", status, "reason", reason, "records", command.records, "packets", command.packets,
+                "uuid", connectedAddress, "sessionId", command.sessionId)));
     }
 
     private void abortCommands(String reason) {
         if (activeCommand != null) failCommand(activeCommand, reason);
         activeCommand = null;
+        historySessionId = null;
+        continuationReady = false;
+        historyCursorOpen = false;
         Command command;
         while ((command = commandQueue.poll()) != null) failCommand(command, reason);
         mainHandler.removeCallbacks(historyTimeout);
@@ -1164,14 +1224,38 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         failLink("Band command timed out", true);
     }
 
+    private void scheduleHistoryPage(Command command) {
+        if (command != activeCommand || command.page.readyStatus() == null) return;
+        mainHandler.removeCallbacks(historyIdle);
+        mainHandler.postDelayed(historyIdle, command.page.terminal() ? 0 : HISTORY_IDLE_MS);
+    }
+
     private void finishHistoryPage() {
         Command command = activeCommand;
-        if (command == null || !command.acknowledged || command.historyStatus == null
-                || packetStream.isInterrupted()) return;
+        if (command == null || packetStream.isInterrupted()) return;
+        String status = command.page.readyStatus();
+        if (status == null) return;
         mainHandler.removeCallbacks(historyTimeout);
         activeCommand = null;
-        historyEvent(command, command.historyStatus, null);
+        if (command.sessionId != null) {
+            continuationReady = "MORE_DATA".equals(status);
+            historyCursorOpen = continuationReady;
+        }
+        historyEvent(command, status, null);
         flushCommandQueue();
+    }
+
+    private boolean reserveHistory(Command command) {
+        if (!command.history) return true;
+        if (command.sessionId == null) return historySessionId == null;
+        if (command.mode == 2) {
+            return command.sessionId.equals(historySessionId) && command.type == historySessionType && continuationReady;
+        }
+        if (historySessionId != null || (activeCommand != null && activeCommand.history)
+                || commandQueue.stream().anyMatch(queued -> queued.history)) return false;
+        historySessionId = command.sessionId;
+        historySessionType = command.type;
+        return true;
     }
 
     private void queueCommand(byte[] command) {
@@ -1189,6 +1273,11 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
                 failCommand(command, "COMMAND_QUEUE_FULL");
                 return;
             }
+            if (!reserveHistory(command)) {
+                failCommand(command, "HISTORY_CURSOR_BUSY");
+                return;
+            }
+            if (command.sessionId != null) continuationReady = false;
             commandQueue.offer(command);
             commandEvent(command, "QUEUED");
             flushCommandQueue();
@@ -1213,7 +1302,9 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
                 mainHandler.post(this::flushCommandQueue);
                 return;
             }
-            command.submittedAt = android.os.SystemClock.elapsedRealtimeNanos();
+            command.opcode = bytes[0] & 0xff;
+            if (command.sessionId != null) historyCursorOpen = true;
+            if (command.sessionId != null) historySessionOpcode = command.opcode;
             if (Build.VERSION.SDK_INT >= 33) {
                 writing = bluetoothGatt.writeCharacteristic(writeCharacteristic, bytes, writeType)
                         == BluetoothStatusCodes.SUCCESS;
@@ -1232,7 +1323,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
         }
         commandEvent(command, "WRITE_SUBMITTED");
         mainHandler.postDelayed(writeTimeout, WRITE_TIMEOUT_MS);
-        if (command.type >= 0) mainHandler.postDelayed(historyTimeout, HISTORY_TIMEOUT_MS);
+        if (command.type >= 0) mainHandler.postDelayed(historyTimeout, command.timeoutMs);
     }
 
     private void closeGatt(boolean emitDisconnected, boolean clearSession) {
@@ -1696,22 +1787,19 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
                 failLink("Band write failed: " + status, true);
                 return;
             }
-            command.acknowledged = true;
+            command.page.acknowledgeWrite();
             commandEvent(command, command.withResponse ? "WRITE_ACKNOWLEDGED" : "WRITE_CALLBACK");
             if (command.type < 0) {
                 activeCommand = null;
                 flushCommandQueue();
-            } else if ("COMPLETED".equals(command.historyStatus) || "EMPTY".equals(command.historyStatus)) {
-                finishHistoryPage();
-            } else if ("MORE_DATA".equals(command.historyStatus)) {
-                mainHandler.removeCallbacks(historyIdle);
-                mainHandler.postDelayed(historyIdle, HISTORY_IDLE_MS);
+            } else {
+                scheduleHistoryPage(command);
             }
         }
     };
 
     private void handleNotification(BluetoothGatt gatt, BluetoothGattCharacteristic characteristic, byte[] value) {
-        if (gatt != bluetoothGatt || disconnecting || !NOTIFY_UUID.equals(characteristic.getUuid()) || value == null) return;
+        if (gatt != bluetoothGatt || disconnecting || !NOTIFY_UUID.equals(characteristic.getUuid()) || value == null || value.length == 0) return;
         PacketWindow.Stream stream = packetStream;
         count("rawPacketsReceived", 1);
         if (stream.isInterrupted()) {
@@ -1723,7 +1811,17 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
             invalidatePacketStream(gatt, stream, "PACKET_QUEUE_OVERFLOW");
             return;
         }
-        long receivedNanos = android.os.SystemClock.elapsedRealtimeNanos();
+        int opcode = value[0] & 0xff;
+        Command active = activeCommand;
+        Command receivedFor = active != null && active.type >= 0 && (opcode == active.opcode || active.type == 16) ? active : null;
+        if (receivedFor != null) {
+            receivedFor.page.notificationReceived();
+            mainHandler.removeCallbacks(historyIdle);
+        } else if (historyCursorOpen && opcode == historySessionOpcode) {
+            packetSlots.release();
+            invalidatePacketStream(gatt, stream, "LATE_HISTORY_PACKET");
+            return;
+        }
         String address = connectedAddress;
         String name = connectedName;
         long receivedAt = System.currentTimeMillis();
@@ -1755,14 +1853,7 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
                             }
                             Map<String, Object> normalized = BandPacket.normalize(data, rawType, type,
                                     BandPacket.uploadTypeName(type), address, name, receivedAt, offsets, receivedZone);
-                            if (key != null && Boolean.TRUE.equals(normalized.get("dataEnd"))) {
-                                Object records = BandPacket.map(normalized.get("data")).get(key);
-                                boolean terminalMarker = packet.length > 1 && packet[packet.length - 1] == (byte) 0xff;
-                                if (!(records instanceof List) || (((List<?>) records).isEmpty() && !terminalMarker)) {
-                                    normalized.put("dataEnd", false);
-                                    normalized.put("historyStatus", "UNKNOWN");
-                                }
-                            }
+                            BandPacket.validateHistoryFrame(normalized, rawType, packet, receivedAt, receivedZone);
                             parsed.add(normalized);
                         }
 
@@ -1781,11 +1872,15 @@ public class RNBleSdkV8Module extends ReactContextBaseJavaModule
                                 // A raw-only callback can also be valid vendor traffic outside history.
                                 diagnostic("PACKET_WITHOUT_PARSED_DATA");
                             }
-                            for (Map<String, Object> data : parsed) deliverPacket(gatt, stream, data, receivedNanos);
+                            for (Map<String, Object> data : parsed) deliverPacket(gatt, stream, data, receivedFor);
                         } catch (RuntimeException error) {
                             count("droppedPackets", 1);
                             invalidatePacketStream(gatt, stream, "PACKET_DELIVERY_FAILED");
                         } finally {
+                            if (receivedFor != null) {
+                                receivedFor.page.notificationDelivered();
+                                scheduleHistoryPage(receivedFor);
+                            }
                             packetSlots.release();
                         }
                     });
