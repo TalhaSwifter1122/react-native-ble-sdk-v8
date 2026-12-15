@@ -32,7 +32,9 @@ function canonical(value) {
 
 function measurementDate(record) {
     if (record.measurementDateValid === false) return null;
-    const source = record.measurementDateRaw ?? record.date ?? record.startTime_SleepData ?? record.startTime;
+    const source = record.measurementDateRaw ?? record.date ?? record.Date ?? record.startTime_SleepData ??
+        record.startTime ?? record.StartTime ?? record.startDate ?? record.measurementTime ?? record.timestamp ??
+        record.time ?? record.Time;
     if (typeof source !== 'string') return null;
     const match = /^(\d{4})[./-](\d{1,2})[./-](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,9}))?)?)?$/.exec(source.trim());
     if (!match) return null;
@@ -176,7 +178,7 @@ export function createHistorySync({ subscribe, native, android, submitUpload, sn
         const report = {
             deviceId: options.deviceId ?? null, bandId: options.bandId ?? null, dataType, sessionId: current.id,
             startDate: null, startedAt: Date.now(), pages: 0, requests: 0, submittedRequests: 0, packets: 0, records: 0,
-            uniqueRecords: 0, uploadAcknowledgements: 0, bleStatus: 'STARTED', uploadStatus: 'EXTERNAL',
+            uniqueRecords: 0, invalidDateRecords: 0, uploadAcknowledgements: 0, bleStatus: 'STARTED', uploadStatus: 'EXTERNAL',
             overallStatus: 'STARTED', errorCode: null, reason: null,
         };
         const key = historyKeys[dataType];
@@ -236,16 +238,30 @@ export function createHistorySync({ subscribe, native, android, submitUpload, sn
             const identities = [];
             records.forEach((record, index) => {
                 if (!record || typeof record !== 'object' || Array.isArray(record)) throw error('INVALID_HISTORY_RECORDS', dataType);
-                const measuredAt = measurementDate(record);
-                if (!measuredAt) unverifiedDates = true;
+                const parsedDate = measurementDate(record);
+                const receivedAt = packet.receivedAtMs ?? packet.packetTimestampMs;
+                const future = parsedDate && Number.isFinite(receivedAt) && +parsedDate > receivedAt + 86400000;
+                const measuredAt = future ? null : parsedDate;
+                if (!measuredAt) {
+                    unverifiedDates = true;
+                    report.invalidDateRecords++;
+                }
                 const recordId = measuredAt ? JSON.stringify([checkpointKey, measuredAt.toISOString(), canonical(record)]) : null;
                 pageRecords.push(recordId ?? JSON.stringify(canonical(record)));
                 const duplicate = recordId && seen.has(recordId);
-                // Keep unidentifiable records and do not advance past a record with an unknown date.
                 if (!duplicate) report.uniqueRecords++;
                 if (recordId) seen.add(recordId);
                 if (measuredAt && (!latestMeasurement || measuredAt > latestMeasurement)) latestMeasurement = measuredAt;
-                if (cutoff && measuredAt && measuredAt < cutoff) {
+                if (!measuredAt) {
+                    if (options.upload) {
+                        diagnostic('HISTORY_RECORD_FILTERED', {
+                            requestId: packet.requestId,
+                            reason: future ? 'FUTURE_MEASUREMENT_DATE' : record.measurementDateError || 'INVALID_MEASUREMENT_DATE',
+                        });
+                    }
+                    return;
+                }
+                if (cutoff && measuredAt < cutoff) {
                     diagnostic('HISTORY_RECORD_FILTERED', { requestId: packet.requestId });
                     return;
                 }

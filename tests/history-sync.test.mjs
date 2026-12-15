@@ -330,3 +330,38 @@ test('does not upload the terminal ahead of a delayed measurement acknowledgemen
     await pending;
     assert.deepEqual(order, [false, true]);
 });
+
+test('filters invalid and future HRV dates from normalized and raw upload data', async () => {
+    const band = fixture(true, true);
+    const uploads = [];
+    const checkpoints = new Map();
+    const checkpointStore = { get: key => checkpoints.get(key), set: (key, value) => checkpoints.set(key, value) };
+    const pending = band.syncHistoryByType(41, {
+        deviceId: 'fixture', checkpointStore, upload: async payload => { uploads.push(payload); },
+    });
+    await nextTick();
+    const valid = { date: '2026-12-15 08:00:00', hrv: 55 };
+    const invalid = { date: '2000.01.00 00:03:30', measurementDateValid: false };
+    const future = { date: '2036.02.06 06:03:30', measurementDateValid: false, measurementDateError: 'FUTURE_MEASUREMENT_DATE' };
+    const malformed = { date: '2026-02-30' };
+    const rows = [invalid, valid, future, malformed, {date: '2036.02.06 06:03:30'}];
+    packet(band, rows, {
+        type: 41, key: 'arrayHRVData', Data: rows, rawVendorPayload: { dicData: rows },
+        packetTimestampMs: Date.parse('2026-12-16T08:00:00Z'),
+    });
+    packet(band, [future], {
+        type: 41, key: 'arrayHRVData', end: true,
+        data: { arrayHRVData: [future], arrayHrvData: [future] },
+    });
+    band.reply('COMPLETED', 6);
+    const report = await pending;
+    assert.equal(report.invalidDateRecords, 5);
+    assert.equal(report.uploadAcknowledgements, 2);
+    assert.equal(checkpoints.size, 0);
+    assert.deepEqual(uploads[0].data.arrayHRVData, [valid]);
+    assert.deepEqual(uploads[0].Data, [valid]);
+    assert.deepEqual(uploads[0].rawVendorPayload.dicData, [valid]);
+    assert.equal(uploads[1].dataEnd, true);
+    assert.deepEqual(uploads[1].data.arrayHRVData, []);
+    assert.deepEqual(uploads[1].data.arrayHrvData, []);
+});

@@ -8,7 +8,6 @@ import {
   setRealtimeData,
   setRawPacketLoggingEnabled,
   configureServer,
-  uploadData,
   getBatteryLevel,
   getDeviceVersion,
   getMacAddress,
@@ -26,8 +25,6 @@ const CONNECTION_TIMEOUT = 20000;
 const DISCONNECTION_TIMEOUT = 5000;
 const HISTORY_START_DELAY_MS = 1000;
 const HISTORY_MAX_PAGES = 100;
-const MAX_ACCEPTED_RECORD_KEYS = 20000;
-const UPLOAD_ACK_TIMEOUT_MS = 90000;
 const REALTIME_KEEPALIVE_MS = 30000;
 const REALTIME_UI_FLUSH_MS = 250;
 const MAC_ADDRESS_RETRY_DELAY_MS = 400;
@@ -36,92 +33,6 @@ const BASELINE_HR = 65;
 // Read the distinct manual SpO₂ stream only where the SDK exposes it.
 const HISTORY_TYPES = [41, 27, 81, 82, 25, 26, 30, 28, 29, 45, 46, 48]
   .filter(type => type !== 46 || Platform.OS !== 'android');
-const HISTORY_ARRAY_KEYS = [
-  'arrayTotalActivityData',
-  'arrayDetailActivityData',
-  'arrayDetailSleepData',
-  'arrayContinuousHR',
-  'arraySingleHR',
-  'arrayActivityModeData',
-  'arrayHRVData',
-  'arrayManualSpo2Data',
-  'arrayAutomaticSpo2Data',
-  'arrayTemperatureData',
-  'arrayDetailSleepAndActivityData',
-  'arrayPPIData',
-  'arrayRRIntervalData',
-];
-
-function isRecordInMonth(record, monthStart) {
-  if (!record || record.measurementDateValid === false) return false;
-  const rawDate =
-    record.measurementDateRaw ??
-    record.date ??
-    record.Date ??
-    record.startTime ??
-    record.StartTime ??
-    record.startDate ??
-    record.startTime_SleepData ??
-    record.measurementTime ??
-    record.timestamp ??
-    record.time ??
-    record.Time;
-  if (typeof rawDate !== 'string') return false;
-
-  const match = /^(\d{4})[./-](\d{1,2})[./-](\d{1,2})/.exec(rawDate.trim());
-  if (!match) return false;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const parsed = new Date(year, month - 1, day);
-  if (parsed.getFullYear() !== year || parsed.getMonth() !== month - 1 || parsed.getDate() !== day) return false;
-  return year === monthStart.getFullYear() && month - 1 === monthStart.getMonth();
-}
-
-function recordKey(type, record, deviceId) {
-  const {
-    measurementDateValid, measurementDateError, packetTimestamp, packetTimestampMs,
-    receivedAt, collectedAtMs, collectedAtLocal, ...measurement
-  } = record;
-  const canonical = value => {
-    if (Array.isArray(value)) return value.map(canonical);
-    if (value && typeof value === 'object') {
-      return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])]));
-    }
-    return value;
-  };
-  return JSON.stringify([deviceId, type, canonical(measurement)]);
-}
-
-function filterPayloadToMonth(payload, monthStart, acceptedKeys, deviceId) {
-  if (!payload?.data || typeof payload.data !== 'object') return null;
-  const data = {...payload.data};
-  const recordKeys = new Set();
-  const isPpi = Number(payload.dataType) === 82;
-  const primaryPpi = Array.isArray(data.arrayPPIData) && data.arrayPPIData.length
-    ? 'arrayPPIData' : 'arrayRRIntervalData';
-
-  for (const key of HISTORY_ARRAY_KEYS) {
-    if (!Array.isArray(data[key])) continue;
-    data[key] = data[key].filter(record => {
-      if (!isRecordInMonth(record, monthStart)) return false;
-      const identity = recordKey(payload.dataType, record, deviceId);
-      if (acceptedKeys.has(identity)) return false;
-      // Keep existing PPI aliases in the payload and deduplicate their primary list.
-      if (isPpi && key !== primaryPpi && (key === 'arrayPPIData' || key === 'arrayRRIntervalData')) {
-        return true;
-      }
-      if (recordKeys.has(identity)) return false;
-      recordKeys.add(identity);
-      return true;
-    });
-  }
-  if (!recordKeys.size) return null;
-
-  // These Android fields can still contain unfiltered copies of vendor history.
-  const {rawVendorPayload, rawHex, Data, dicData, ...metadata} = payload;
-  return {payload: {...metadata, data}, recordKeys};
-}
 
 function normalizeBackendConfig(config, fallbackDeviceId) {
   const inputUrl = config?.url || config?.baseUrl;
@@ -247,11 +158,8 @@ export const BandProvider = ({children, backendConfig}) => {
   const disconnectionTimeoutRef = useRef(null);
   const lastConnectedAddressRef = useRef(null);
   const historySessionRef = useRef(null);
-  const uploadAckRef = useRef(null);
-  const acceptedHistoryRef = useRef({scope: null, keys: new Set()});
+  const historyPlanRef = useRef(null);
   const connectionGenerationRef = useRef(0);
-  const uploadSequenceRef = useRef(0);
-  const deferredHistoryRef = useRef({scope: null, types: new Set()});
   const macAddressWaitRef = useRef(null);
   const bandIdentityRef = useRef(null);
   const realtimeKeepAliveRef = useRef(null);
@@ -324,9 +232,6 @@ export const BandProvider = ({children, backendConfig}) => {
       clearTimeout(session.startTimer);
       if (session.activeType != null) cancelHistorySync();
     }
-    const pending = uploadAckRef.current;
-    uploadAckRef.current = null;
-    pending?.reject(new Error('Band history sync interrupted'));
   }, []);
 
   const stopRealtimeFlushLoop = useCallback(() => {
@@ -412,119 +317,71 @@ export const BandProvider = ({children, backendConfig}) => {
   useEffect(() => {
     startRealtimeFlushLoop();
 
-    const uploadFilteredPage = async (session, packet) => {
-      const attemptId = `${session.syncId}-${++uploadSequenceRef.current}`;
-      let pending;
-      const acknowledgement = new Promise((resolve, reject) => {
-        pending = {attemptId, session, resolve, reject};
-        uploadAckRef.current = pending;
-      });
-      const timeout = setTimeout(
-        () => pending.reject(new Error('Timed out waiting for HTTP upload status')),
-        UPLOAD_ACK_TIMEOUT_MS,
-      );
-
-      try {
-        await Promise.all([
-          acknowledgement,
-          uploadData({
-            ...packet,
-            clientUploadId: attemptId,
-            clientAttemptId: attemptId,
-            clientSyncId: session.syncId,
-          }, session.uploadConfig),
-        ]);
-      } finally {
-        clearTimeout(timeout);
-        if (uploadAckRef.current === pending) uploadAckRef.current = null;
-      }
-    };
-
-    const collectPage = (session, incoming) => {
-      session.uploads = session.uploads.then(async () => {
-        if (historySessionRef.current !== session || session.uploadFailed) return;
-        const filtered = filterPayloadToMonth(incoming, session.monthStart, session.acceptedKeys, session.scope);
-        if (!filtered) return;
-        const identity = session.identity;
-        await uploadFilteredPage(session, {
-          ...filtered.payload,
-          uuid: identity.uuid || filtered.payload.uuid,
-          name: identity.name || filtered.payload.name,
-          address: identity.address || identity.uuid || filtered.payload.address,
-          macAddress: identity.macAddress || filtered.payload.macAddress,
-        });
-        if (historySessionRef.current !== session) return;
-        for (const key of filtered.recordKeys) {
-          session.acceptedKeys.add(key);
-          if (session.acceptedKeys.size > MAX_ACCEPTED_RECORD_KEYS) {
-            session.acceptedKeys.delete(session.acceptedKeys.values().next().value);
-          }
-        }
-      }).catch(() => {
-        session.uploadFailed = true;
-        if (historySessionRef.current === session) {
-          setConnectionError('History upload failed. Reconnect to retry the current-month read.');
-          cancelHistorySync();
-        }
-      });
-    };
-
     const startHistorySync = (device, uploadConfig) => {
       stopHistorySync();
       stopRealtimeKeepAlive();
-      const now = new Date();
-      const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+      const startDate = new Date();
+      startDate.setHours(0, 0, 0, 0);
+      startDate.setDate(startDate.getDate() - 6);
       const identity = {...bandIdentityRef.current};
       const scope = JSON.stringify([
         uploadConfig.baseUrl, uploadConfig.endpoint, uploadConfig.deviceId,
-        identity.macAddress, now.getFullYear(), now.getMonth(),
+        identity.macAddress, startDate.toISOString(),
       ]);
-      if (acceptedHistoryRef.current.scope !== scope ||
-          acceptedHistoryRef.current.authToken !== uploadConfig.authToken) {
-        acceptedHistoryRef.current = {scope, authToken: uploadConfig.authToken, keys: new Set()};
-      }
-      if (deferredHistoryRef.current.scope !== scope ||
-          deferredHistoryRef.current.authToken !== uploadConfig.authToken) {
-        deferredHistoryRef.current = {scope, authToken: uploadConfig.authToken, types: new Set()};
+      let plan = historyPlanRef.current;
+      if (!plan || plan.scope !== scope || plan.authToken !== uploadConfig.authToken) {
+        plan = {
+          scope,
+          authToken: uploadConfig.authToken,
+          remaining: new Set(HISTORY_TYPES),
+          failures: new Map(),
+        };
+        historyPlanRef.current = plan;
       }
       const session = {
-        scope,
-        deferredTypes: deferredHistoryRef.current.types,
         identity,
         uploadConfig,
         configuredDeviceId: backendConfigRef.current?.deviceId,
-        monthStart,
-        syncId: `band-${Date.now()}-${++uploadSequenceRef.current}`,
         packetIds: new Set([device?.uuid, device?.address, lastConnectedAddressRef.current].filter(Boolean)),
         activeType: null,
-        requestId: null,
-        uploads: Promise.resolve(),
-        acceptedKeys: acceptedHistoryRef.current.keys,
       };
       historySessionRef.current = session;
       session.startTimer = setTimeout(async () => {
         try {
-          if (session.deferredTypes.size) {
-            setConnectionError('History sync is partial. Some categories timed out on the previous connection.');
-          }
-          for (const type of HISTORY_TYPES) {
-            if (historySessionRef.current !== session || session.uploadFailed) break;
-            if (session.deferredTypes.has(type)) continue;
+          await plan.inFlight?.catch(() => {});
+          for (const type of plan.remaining) {
+            if (historySessionRef.current !== session) return;
             session.activeType = type;
-            session.requestId = null;
+            plan.remaining.delete(type);
+            plan.failures.set(type, 'INTERRUPTED');
+            console.info('RESULTINSYC', {stage: 'START', type});
             try {
-              await syncHistoryByType(type, {startDate: monthStart, maxPages: HISTORY_MAX_PAGES, retries: 1});
+              plan.inFlight = syncHistoryByType(type, {
+                startDate,
+                deviceId: uploadConfig.deviceId,
+                upload: uploadConfig,
+                maxPages: HISTORY_MAX_PAGES,
+                timeoutMs: 30000,
+                retries: 1,
+              });
+              const result = await plan.inFlight;
+              plan.failures.delete(type);
+              console.info('RESULTINSYC', {stage: 'DONE', type, ...result});
             } catch (error) {
-              await session.uploads;
-              if (historySessionRef.current === session && !session.uploadFailed) {
-                setConnectionError(`History sync incomplete for data type ${type} (${error?.code || 'FAILED'}).`);
-              }
-              if (error?.code !== 'PAGE_LIMIT' && error?.code !== 'UNSUPPORTED') return;
+              const code = error?.code || 'FAILED';
+              plan.failures.set(type, code);
+              console.warn('RESULTINSYC', {stage: 'FAILED', type, code, result: error?.result});
+              // The disconnect event may arrive after the SDK rejects the read.
+              if (code === 'DISCONNECTED') return;
+            } finally {
+              plan.inFlight = null;
+              session.activeType = null;
             }
-            await session.uploads;
           }
-          if (historySessionRef.current === session && !session.uploadFailed) {
-            session.deferredTypes.clear();
+          if (historySessionRef.current === session) {
+            const failed = [...plan.failures].map(([type, code]) => type + ' (' + code + ')');
+            setConnectionError(failed.length ? 'History sync incomplete for ' + failed.join(', ') + '.' : null);
+            historyPlanRef.current = null;
           }
         } finally {
           if (historySessionRef.current === session) {
@@ -534,22 +391,6 @@ export const BandProvider = ({children, backendConfig}) => {
         }
       }, HISTORY_START_DELAY_MS);
     };
-
-    const commandSubscription = addBleListener(BleEvents.COMMAND_STATUS, event => {
-      const session = historySessionRef.current;
-      if (session?.activeType === event?.dataType && event?.status === 'QUEUED' &&
-          event.requestId?.startsWith('history-')) {
-        session.requestId = event.requestId;
-      }
-    });
-
-    const historyStatusSubscription = addBleListener(BleEvents.HISTORY_STATUS, event => {
-      const session = historySessionRef.current;
-      if (session?.requestId && session.requestId === event?.requestId &&
-          event.status === 'FAILED' && event.reason === 'HISTORY_TIMEOUT') {
-        session.deferredTypes.add(session.activeType);
-      }
-    });
 
     const connectedSubscription = addBleListener(BleEvents.CONNECTED, async device => {
       const incomingId = device?.uuid || device?.address;
@@ -618,8 +459,7 @@ export const BandProvider = ({children, backendConfig}) => {
         }
       }
 
-      // Configure explicit uploads. Native auto-upload is not started because
-      // it sends every packet without applying the month filter.
+      // Each managed history call owns its upload and measurement-date filtering.
       const resolvedBackendConfig = normalizeBackendConfig(backendConfigRef.current, macAddress);
 
       const stableBackendDeviceId = verification?.deviceId || resolvedBackendConfig?.deviceId;
@@ -633,21 +473,10 @@ export const BandProvider = ({children, backendConfig}) => {
         ...resolvedBackendConfig,
         deviceId: stableBackendDeviceId,
         enableSleepContext: false,
-        retryCount: 0,
-      };
-      const matchesUpload = (body, event) => {
-        const pending = uploadAckRef.current;
-        const payload = body?.payload ?? body;
-        const attemptId = event?.clientAttemptId ?? payload?.clientAttemptId;
-        const syncId = event?.clientSyncId ?? payload?.clientSyncId;
-        return pending && pending.attemptId === attemptId && pending.session.syncId === syncId ? pending : null;
+        retryCount: resolvedBackendConfig.retryCount ?? 1,
       };
       stopAutoUpload();
-      configureServer({
-        ...uploadConfig,
-        onSuccess: (body, event) => matchesUpload(body, event)?.resolve(),
-        onError: (error, body, event) => matchesUpload(body, event)?.reject(error),
-      });
+      configureServer(uploadConfig);
 
       isUploadingEnabledRef.current = true;
       updateConnectionState('connected');
@@ -709,14 +538,9 @@ export const BandProvider = ({children, backendConfig}) => {
     });
 
     const dataSubscription = addBleListener(BleEvents.DATA, async payload => {
-      const eventType = Number(payload?.dataType);
       const session = historySessionRef.current;
       const packetId = payload?.uuid || payload?.address;
       if (packetId && session?.packetIds.size && !session.packetIds.has(packetId)) return;
-      if (session?.activeType === eventType && session.requestId && payload.requestId === session.requestId) {
-        collectPage(session, payload);
-      }
-
       if (!payload?.data) {
         return;
       }
@@ -777,8 +601,6 @@ export const BandProvider = ({children, backendConfig}) => {
       clearDisconnectionTimeout();
 
       connectionGenerationRef.current++;
-      commandSubscription?.remove?.();
-      historyStatusSubscription?.remove?.();
       connectedSubscription?.remove?.();
       disconnectedSubscription?.remove?.();
       rawSub?.remove?.();

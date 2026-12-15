@@ -92,7 +92,7 @@ Android type 46 remains unsupported as a separate managed stream. The public leg
 
 ## Date selection, recovery, and delivery
 
-For SDK-owned uploads, start at the latest position and filter using the measurement date. This bypasses ambiguous firmware date seeks. Use the requested local calendar day inclusively. Keep one additional day for grouped records that may span midnight. Keep records with unverified dates and withhold checkpoint advancement when those dates could hide a newer reading. History traversal continues through older records until a terminal or incomplete outcome. The app-controlled legacy route still supplies the vendor date on mode 0.
+For SDK-owned uploads, start at the latest position and filter using the measurement date. This bypasses ambiguous firmware date seeks. Use the requested local calendar day inclusively. Keep one additional day for grouped records that may span midnight. Exclude records with missing, invalid, or future measurement dates from SDK-owned uploads. The original DATA event still carries them for diagnostics. The report counts them in `invalidDateRecords` and withholds checkpoint advancement. A valid terminal packet is still uploaded when its measurements are filtered out. History traversal continues through older records until a terminal or incomplete outcome. The app-controlled legacy route still supplies the vendor date on mode 0.
 
 Checkpoints are keyed by account scope, registered device, optional band ID, and type. The optional store advances only after valid BLE completion and every required upload acknowledgement. When there is an existing checkpoint, a run with a later manually selected start date does not advance it. Reuse the confirmed date for overlap on restart. Exact record identity includes the device/type scope, timestamp, and measurement content, including PPI/RR arrays and activity totals. Records with uncertain identity are kept. A bounded process-local cache remembers acknowledged records. Apps can implement optional async `hasAcknowledgedRecord(identity)` and `acknowledgeRecord(identity)` hooks for durable deduplication. Treat record identities as health data and keep them out of logs.
 
@@ -112,7 +112,7 @@ Subscribe to `BleEvents.SDK_DIAGNOSTIC` or call `getSyncDiagnostics()` for nativ
 
 ## Verification and manual QA
 
-- `npm test` passed 26 tests. Use Node 22.15 or later.
+- `npm test` passed 27 tests. Use Node 22.15 or later.
 - Run `sh tests/run-android-host.sh` with JDK 17+ and `V8_HOST_CLASSPATH` pointing to OkHttp 4.12, Okio JVM, Kotlin stdlib, and org.json. Six host test groups passed. The harness exercises real Android JAR parser framing, packet admission, write acknowledgement ordering, and HTTP retry correlation.
 - Android SDK bridge sources compiled with JDK 17 against Android API 35 and React Android 0.88.2. iOS bridge sources compiled and archived with the vendor library for arm64 against the iPhoneOS 26.2 SDK and installed React Native headers. Full host-app assembly, physical-band sync, and live backend acknowledgement remain unverified.
 
